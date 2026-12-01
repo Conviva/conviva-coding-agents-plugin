@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "conviva-telemetry",
+  "version": "1.2.0",
+  "description": "Exports coding-agent sessions, turns, tools and model usage as Conviva OTLP traces.",
+  "author": {
+    "name": "Conviva"
+  },
+  "extensions": {
+    "com.openai": {
+      "hooks": "./hooks/hooks.json",
+      "interface": {
+        "displayName": "Conviva Telemetry",
+        "shortDescription": "Coding-agent telemetry to Conviva",
+        "developerName": "Conviva",
+        "category": "Productivity",
+        "capabilities": [
+          "Read"
+        ]
+      }
+    }
+  }
+}

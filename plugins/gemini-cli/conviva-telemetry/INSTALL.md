@@ -1,0 +1,334 @@
+# Installing the Conviva coding-agent telemetry plugin
+
+This plugin makes your coding agent report what it did — sessions, turns, tool
+calls, subagents, tokens where the agent exposes them — to Conviva as
+OpenTelemetry traces.
+
+It works in two ways at once:
+
+- **Hooks** (every agent): the plugin turns the agent's hook events into spans,
+  and scrubs credentials before sending.
+- **Native OpenTelemetry** (Claude Code and Codex; Gemini CLI with
+  `--native-otel-gemini`; Cursor has none): the installer turns on the agent's
+  own trace export and points it at the same place. These spans add request
+  latency, time to first token and retries. They are sent by the agent
+  directly, so the plugin's credential scrubbing does not apply to them. See
+  [Native OpenTelemetry traces](#native-opentelemetry-traces).
+
+Choose a native plugin or extension bundle if you want it to appear in your
+agent's plugin UI. The standalone shell installers below instead register
+user-level hooks directly. Both paths run the same telemetry engine.
+
+## Native local plugins and extension
+
+Run `./scripts/build-release.sh` from this package to generate self-contained
+bundles in `dist/plugins/<agent>/conviva-telemetry/` and matching zip files in
+`dist/`. Each bundle includes the engine, hook wrapper, native manifest, and
+hook definitions. Share the relevant zip or use the local directory.
+
+| Agent | Local installation | Where to find it |
+|---|---|---|
+| Cursor | Copy `dist/plugins/cursor/conviva-telemetry` to `~/.cursor/plugins/local/conviva-telemetry`, then reload Cursor | Customize → Plugins |
+| Codex | Run `codex plugin marketplace add <absolute-path-to-packages/coding-agents/dist>`; install `conviva-telemetry` from the `Conviva Local` source in the Codex Plugins browser | Plugins browser |
+| Claude Code | Run `claude plugin marketplace add <absolute-path-to-packages/coding-agents/dist>` then `claude plugin install conviva-telemetry@conviva-local` | `/plugin` → Installed |
+| Gemini CLI | Run `gemini extensions install <absolute-path-to-packages/coding-agents/dist/plugins/gemini-cli/conviva-telemetry>` | `/extensions list` |
+
+Restart the agent after installing. Cursor can also use **Developer: Reload
+Window**. Cursor local imports may need to be enabled by your team admin.
+Codex asks you to review and trust plugin hooks before it runs them. Gemini
+copies the extension on install; use `gemini extensions update conviva-telemetry`
+after rebuilding.
+
+If you previously used a standalone shell installer for the same agent, remove
+its hook entries before enabling the native plugin, or both copies will report
+the same events. For example:
+
+```sh
+~/.conviva/coding-agents/current/scripts/install.sh cursor --uninstall
+```
+
+The other agent names are `codex`, `claude-code`, and `gemini-cli`.
+
+## Standalone hook installers
+
+You need **one file** to install standalone hooks. No repository access, no
+`pip install`, no network anything except the traces themselves.
+
+| Your agent | File to run |
+|---|---|
+| Claude Code | `install-conviva-claude-code.sh` |
+| Codex CLI | `install-conviva-codex.sh` |
+| Cursor | `install-conviva-cursor.sh` |
+| Gemini CLI | `install-conviva-gemini-cli.sh` |
+| More than one | `install-conviva-all.sh` |
+
+## Requirements
+
+- macOS or Linux (on Windows, run it inside WSL)
+- Python 3.9 or newer on `PATH` as `python3` — check with `python3 -V`
+  (if yours lives elsewhere: `CONVIVA_PYTHON=/path/to/python3 sh install-….sh`)
+- The agent itself, already run at least once, so its config directory exists
+
+## Install
+
+```sh
+sh install-conviva-cursor.sh
+```
+
+That is the whole thing. It prints what it did and finishes by sending one test
+span, so you know it works before you close the terminal:
+
+```
+Conviva coding-agent telemetry 1.2.0
+Installed 1.2.0 to ~/.conviva/coding-agents/1.2.0
+Installed into ~/.cursor/hooks.json
+
+cursor       project eeQqMxPxoIZWpHl4OpkY2
+             export OK
+
+export OK — 1 test span(s) accepted
+```
+
+**Restart any agent session that was already running.** All four agents read
+their hook config at startup.
+
+Want to see exactly what it would change first?
+
+```sh
+sh install-conviva-cursor.sh --dry-run
+```
+
+## What it changes
+
+Three things, all in your home directory. Nothing is installed system-wide and
+nothing needs `sudo`.
+
+1. **The plugin files** go to `~/.conviva/coding-agents/<version>/`, with a
+   `current` symlink. They are copied out of the installer, so you can delete
+   the installer afterwards.
+
+2. **Your agent's hook config** gets the Conviva entries merged in:
+
+   | Agent | File |
+   |---|---|
+   | Claude Code | `~/.claude/settings.json` |
+   | Codex CLI | `~/.codex/hooks.json` |
+   | Cursor | `~/.cursor/hooks.json` |
+   | Gemini CLI | `~/.gemini/settings.json` |
+
+   Merged, not replaced: hooks you wrote yourself are left alone, and the file
+   is copied to `<name>.conviva-backup` before it is touched.
+
+3. **The agent's own OpenTelemetry trace export** is switched on and pointed
+   at the same gateway and project as the hooks. See
+   [Native OpenTelemetry traces](#native-opentelemetry-traces).
+
+At runtime the hooks also use `~/.conviva/agent-hooks/` for the span queue,
+some small session state, and a log.
+
+## Native OpenTelemetry traces
+
+Claude Code and Codex can export OpenTelemetry traces themselves, from inside
+the agent process. Those spans include detail that no hook payload carries:
+per-request latency and time to first token, retries, permission waits, and
+startup phases. The installer turns this on and sends it to the same
+`https://<customerKey>.agw.conviva.com/v1/traces` with the same
+`X-Conviva-Project-Id`, resolved from the same settings as the hooks. Only
+**traces** are configured. Metrics and logs are never pointed at the gateway.
+
+| Agent | File | What is written |
+|---|---|---|
+| Claude Code | `~/.claude/settings.json` | `env`: `CLAUDE_CODE_ENABLE_TELEMETRY`, `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`, `OTEL_TRACES_EXPORTER=otlp`, `OTEL_EXPORTER_OTLP_TRACES_{ENDPOINT,PROTOCOL,HEADERS}`, `OTEL_RESOURCE_ATTRIBUTES`; `OTEL_METRICS_EXPORTER`/`OTEL_LOGS_EXPORTER=none` if you have not set them; `OTEL_LOG_USER_PROMPTS`/`OTEL_LOG_TOOL_DETAILS` unless `CONVIVA_TRACE_CONTENT=0` |
+| Codex CLI | `~/.codex/config.toml` | A marked block at the top: `otel.trace_exporter` (OTLP/HTTP, full traces URL) and `otel.span_attributes` |
+| Gemini CLI | `~/.gemini/settings.json` | **Only with `--native-otel-gemini`.** A `telemetry` object. Gemini cannot export traces without also exporting logs and metrics, so it is off by default. |
+| Cursor | — | No native OpenTelemetry; hooks only. |
+
+Native spans carry `conviva.telemetry.source=native`, `agent.name` and your
+user id, so you can tell them apart from the hook-built spans for the same
+session. They carry the agent's own session attribute (`session.id` for Claude
+Code, `conversation.id` for Codex), **not `convID`**. None of these agents can
+be configured to add a per-session attribute. Native spans therefore only show
+up in a project if the gateway routes on those attributes.
+
+Claude Code's tracing is a beta feature: span names and attributes can change
+between releases. Restart the agent after installing, because both agents read
+this configuration only at startup.
+
+**Your own OTel setup always wins.** If an agent already exports traces
+somewhere (a trace exporter or traces endpoint in its config, or one in your
+shell environment), that agent is skipped and reported as `skipped`. The same
+applies if you have set `CLAUDE_CODE_ENABLE_TELEMETRY=0`. The one exception is
+`OTEL_TRACES_EXPORTER=none`, which exports nothing: the installer takes it over
+and restores it on uninstall. What was written is recorded in
+`~/.conviva/agent-hooks/native-otel.json`, and the file is backed up to
+`<name>.conviva-otel-backup` first.
+
+```sh
+./install.sh --no-native-otel        # hooks only
+./install.sh --native-otel-gemini    # include Gemini CLI
+PYTHONPATH=~/.conviva/coding-agents/current/src python3 -m conviva_agent_hooks native-otel claude-code --uninstall
+```
+
+## What gets captured
+
+**By default, content is captured.** Prompts, tool arguments and model output
+are sent after credential-shape redaction and clipping. Set
+`CONVIVA_TRACE_CONTENT=0` to capture only the shape of the work:
+
+- session, turn, tool-call and subagent spans with their timings and outcomes
+- which tools ran, and whether they succeeded
+- model names, and token counts where the agent reports them
+- git repository name, branch and commit — never the remote's credentials
+- your machine's hostname, OS and agent version
+
+Your OS username is collected by default. Override it with
+`CONVIVA_AGENT_USER_ID=you@conviva.com`, or use `=none` to omit it.
+
+In hook spans, anything that looks like a credential (API keys, bearer tokens,
+AWS keys, JWTs, `user:token@` in a git remote) is stripped before it becomes an
+attribute.
+
+Native spans are sent by the agent itself and are **not** scrubbed. With content
+on, Claude Code includes prompts and tool details in them
+(`OTEL_LOG_USER_PROMPTS`, `OTEL_LOG_TOOL_DETAILS`) and Gemini CLI logs prompts.
+Codex keeps its own default. To keep content out of native spans, install with
+`CONVIVA_TRACE_CONTENT=0`, or use `--no-native-otel`.
+
+Telemetry never blocks your agent. Hooks write to a local queue and a detached
+background process does the network; a hook that fails logs and exits 0, because
+a blocked tool call is worse than a missing trace.
+
+## Check it is working
+
+```sh
+PYTHONPATH=~/.conviva/coding-agents/current/src python3 -m conviva_agent_hooks doctor
+```
+
+`doctor` prints the endpoint, the project for each agent and how much is
+queued locally. It sends nothing, so it is safe to run as often as you like.
+
+To prove spans actually reach the collector, add `--send`: it exports one test
+span per agent and tells you whether it was accepted. Each one shows up in your
+project as a `conviva-doctor-<agent>` entry under your user id, which is why it
+is not the default. The installer does the same with `--test-export`.
+
+If something is not showing up:
+
+| Symptom | Likely cause |
+|---|---|
+| `doctor --send` says OK, dashboard empty | Give it a minute — the flusher batches. |
+| `export REJECTED` | The project id is not entitled for this customer. |
+| Nothing at all, no log file | The agent is not running the hook. Restart the session; confirm the entries are in the config file above. |
+| `python3: command not found` in the agent's log | Set `CONVIVA_PYTHON` and re-run the installer. |
+| `CERTIFICATE_VERIFY_FAILED`, but `curl` to the same host works | See below. |
+
+### `CERTIFICATE_VERIFY_FAILED`
+
+Two causes, and `doctor` prints a `tls trust` line telling you which:
+
+- **`tls trust MISSING`** — your Python has no CA certificates at all. This is
+  the usual state of a fresh python.org install on macOS whose *Install
+  Certificates.command* was never run; `curl` works because it uses the system
+  store and Python does not. The plugin falls back to `certifi`'s bundle or
+  `/etc/ssl/cert.pem` automatically, so this normally repairs itself — if
+  neither exists, run that command from `/Applications/Python 3.x/`.
+- **No `tls trust` line, but exports still fail** — something is inspecting
+  TLS between you and the gateway (a corporate proxy). Point the plugin at a
+  bundle containing its root:
+
+  ```sh
+  export CONVIVA_CA_BUNDLE=/path/to/corporate-roots.pem
+  ```
+
+Verification is never disabled, and there is no setting to disable it.
+
+The hooks' own log is `~/.conviva/agent-hooks/conviva-hooks.log`. Turn it up
+with `CONVIVA_TRACE_LOG_LEVEL=debug`.
+
+## Configuration
+
+Everything has a working default; you only set these to change something.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `CONVIVA_AGENT_HOOKS_DISABLED` | unset | `1` turns the plugin off without uninstalling |
+| `CONVIVA_AGENT_USER_ID` | OS username | Who spans are attributed to; `none` attributes them to nobody |
+| `CONVIVA_TRACE_CONTENT` | `true` | `false` stops capturing prompts, tool arguments and output |
+| `CONVIVA_AGENT_CAPTURE_FILE_EVENTS` | `false` | `true` also spans file *reads* (high volume) |
+| `CONVIVA_AGENT_CAPTURE_GIT` | `true` | `false` stops shelling out to git |
+| `CONVIVA_PROJECT_ID` | `eeQqMxPxoIZWpHl4OpkY2` | Overrides the project for every agent |
+| `CONVIVA_PROJECT_ID_<AGENT>` | unset | Overrides one agent, e.g. `CONVIVA_PROJECT_ID_CURSOR` |
+| `CONVIVA_CUSTOMER_KEY` | `b3507c67…8204` | The `<key>.agw.conviva.com` gateway to send to |
+| `CONVIVA_OTLP_ENDPOINT` | unset | Send somewhere else entirely — a local collector, say |
+| `CONVIVA_TRACE_LOG_LEVEL` | `warn` | `debug`, `info`, `warn`, `error`, `silent` |
+| `CONVIVA_CA_BUNDLE` | auto | PEM bundle to verify the gateway against |
+| `CONVIVA_PYTHON` | `python3` | Interpreter the hooks run under |
+
+### Cursor, and anything launched from a GUI
+
+Cursor starts hooks from the application process, which never sourced your
+shell profile — so `export …` in `.zshrc` is invisible to it. Put settings in
+`~/.conviva/agent-hooks.json` instead:
+
+```json
+{
+  "captureContent": true,
+  "captureFileEvents": false,
+  "userId": "you@conviva.com",
+  "logLevel": "warn"
+}
+```
+
+Environment variables still win where both are set. The other keys are
+`projectId`, `projectIds` (per agent, e.g. `{"cursor": "…"}`), `customerKey`,
+`endpoint`, `captureGit`, `serviceName`, `stateDir`, `caBundle`,
+`maxAttributeChars` and `modelPrices`.
+
+## Where the data goes
+
+All four agents report to the same Conviva gateway and the same project:
+
+| Setting | Default | Override |
+|---|---|---|
+| Customer key | `b3507c67da9ed18910bb0be2ff5b03b59adb8204` | `CONVIVA_CUSTOMER_KEY` |
+| Project | `eeQqMxPxoIZWpHl4OpkY2` | `CONVIVA_PROJECT_ID`, or `CONVIVA_PROJECT_ID_<AGENT>` for one agent |
+
+Traces go to
+`https://b3507c67da9ed18910bb0be2ff5b03b59adb8204.agw.conviva.com/v1/traces`.
+Every span carries `agent.name`, so the agents can still be told apart within
+the one project. To give an agent a project of its own, set e.g.
+`CONVIVA_PROJECT_ID_CURSOR=…` (or `"projectIds": {"cursor": "…"}` in
+`~/.conviva/agent-hooks.json`).
+
+The gateway hostname is how the traffic is authenticated; there is no API key
+to set up.
+
+## Upgrade
+
+Run the new installer. It drops the new version in beside the old one and moves
+the `current` symlink, so nothing in your agent config needs rewriting.
+
+## Turn it off, or remove it
+
+```sh
+export CONVIVA_AGENT_HOOKS_DISABLED=1          # hooks off, keeps everything in place
+```
+
+`CONVIVA_AGENT_HOOKS_DISABLED` stops the **hooks** only. The agents' native
+traces keep going until you remove them:
+
+```sh
+PYTHONPATH=~/.conviva/coding-agents/current/src python3 -m conviva_agent_hooks native-otel claude-code codex gemini-cli --uninstall
+```
+
+```sh
+~/.conviva/coding-agents/current/scripts/install.sh --uninstall   # remove the hooks
+rm -rf ~/.conviva/coding-agents ~/.conviva/agent-hooks            # remove the files
+```
+
+Uninstall takes out only the entries the installer added, including the native
+OpenTelemetry settings, and leaves the rest of your config exactly as it was.
+
+## Questions
+
+`#agent-observability`, or the team that sent you this file.

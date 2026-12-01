@@ -1,0 +1,52 @@
+#!/bin/sh
+# Bridge from a Gemini CLI hook to the conviva_agent_hooks package.
+#
+# The one rule this script exists to enforce: it must exit 0 and stay silent on
+# stdout no matter what goes wrong. The agent reads a hook's exit code as a
+# decision (2 blocks the tool) and its stdout as protocol JSON, so a telemetry
+# plugin that errors loudly is a telemetry plugin that stops people working.
+#
+# Override the interpreter with CONVIVA_PYTHON if python3 is not the right one,
+# and the engine location with CONVIVA_HOOK_ENGINE (the directory *containing*
+# conviva_agent_hooks/).
+
+PY="${CONVIVA_PYTHON:-python3}"
+
+if ! command -v "$PY" >/dev/null 2>&1; then
+    # Drain stdin so the agent does not see a broken pipe, then say nothing.
+    cat >/dev/null 2>&1
+    exit 0
+fi
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+# Where the engine lives depends on how this plugin was installed: a source
+# checkout, a release tarball, a marketplace clone and a vendored copy all put
+# it somewhere different. Rather than hard-code one of them, walk up looking
+# for the package. An installed (pip/pipx) copy needs no path at all, which is
+# why not finding one is not an error.
+engine="$CONVIVA_HOOK_ENGINE"
+if [ -z "$engine" ]; then
+    dir="$here"
+    depth=0
+    while [ "$depth" -lt 6 ]; do
+        for sub in src lib .; do
+            if [ -f "$dir/$sub/conviva_agent_hooks/__init__.py" ]; then
+                engine=$(CDPATH= cd -- "$dir/$sub" && pwd)
+                break
+            fi
+        done
+        [ -n "$engine" ] && break
+        dir=$(dirname -- "$dir")
+        [ "$dir" = "/" ] && break
+        depth=$((depth + 1))
+    done
+fi
+
+[ -n "$engine" ] && PYTHONPATH="$engine${PYTHONPATH:+:$PYTHONPATH}" && export PYTHONPATH
+
+# stdout is swallowed because the agent parses it; stderr is left alone so the
+# agent's own debug log picks up anything the hook has to say.
+"$PY" -m conviva_agent_hooks "$@" >/dev/null
+
+exit 0

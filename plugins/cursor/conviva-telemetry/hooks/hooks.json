@@ -1,0 +1,101 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor sessionStart",
+        "timeout": 10
+      }
+    ],
+    "beforeSubmitPrompt": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor beforeSubmitPrompt",
+        "timeout": 5
+      }
+    ],
+    "preToolUse": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor preToolUse",
+        "timeout": 5
+      }
+    ],
+    "postToolUse": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor postToolUse",
+        "timeout": 5
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor postToolUseFailure",
+        "timeout": 5
+      }
+    ],
+    "beforeShellExecution": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor beforeShellExecution",
+        "timeout": 5
+      }
+    ],
+    "afterShellExecution": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor afterShellExecution",
+        "timeout": 5
+      }
+    ],
+    "beforeMCPExecution": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor beforeMCPExecution",
+        "timeout": 5
+      }
+    ],
+    "afterMCPExecution": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor afterMCPExecution",
+        "timeout": 5
+      }
+    ],
+    "afterFileEdit": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor afterFileEdit",
+        "timeout": 5
+      }
+    ],
+    "subagentStart": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor subagentStart",
+        "timeout": 5
+      }
+    ],
+    "subagentStop": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor subagentStop",
+        "timeout": 10
+      }
+    ],
+    "preCompact": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor preCompact",
+        "timeout": 5
+      }
+    ],
+    "afterAgentResponse": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor afterAgentResponse",
+        "timeout": 5
+      }
+    ],
+    "stop": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor stop",
+        "timeout": 15
+      }
+    ],
+    "sessionEnd": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor sessionEnd",
+        "timeout": 15
+      }
+    ]
+  }
+}

@@ -1,0 +1,5 @@
+{
+  "name": "conviva-telemetry",
+  "version": "1.2.0",
+  "description": "Exports coding-agent sessions, turns, tools and model usage as Conviva OTLP traces."
+}

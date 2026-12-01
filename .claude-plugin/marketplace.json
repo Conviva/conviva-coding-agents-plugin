@@ -1,0 +1,15 @@
+{
+  "name": "conviva",
+  "description": "Conviva coding-agent telemetry plugins",
+  "owner": {
+    "name": "Conviva"
+  },
+  "plugins": [
+    {
+      "name": "conviva-telemetry",
+      "source": "./plugins/claude-code/conviva-telemetry",
+      "description": "Exports coding-agent sessions, turns, tools and model usage as Conviva OTLP traces.",
+      "version": "1.2.0"
+    }
+  ]
+}

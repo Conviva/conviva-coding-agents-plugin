@@ -1,0 +1,126 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "conviva-session-start",
+            "command": "\"${extensionPath}/scripts/conviva-hook\" gemini-cli SessionStart",
+            "timeout": 10000
+          }
+        ]
+      }
+    ],
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "conviva-turn-start",
+            "command": "\"${extensionPath}/scripts/conviva-hook\" gemini-cli BeforeAgent",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "BeforeModel": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "conviva-llm-start",
+            "command": "\"${extensionPath}/scripts/conviva-hook\" gemini-cli BeforeModel",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "AfterModel": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "conviva-llm-chunk",
+            "command": "\"${extensionPath}/scripts/conviva-hook\" gemini-cli AfterModel",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "BeforeTool": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "conviva-tool-start",
+            "command": "\"${extensionPath}/scripts/conviva-hook\" gemini-cli BeforeTool",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "conviva-tool-end",
+            "command": "\"${extensionPath}/scripts/conviva-hook\" gemini-cli AfterTool",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "conviva-notification",
+            "command": "\"${extensionPath}/scripts/conviva-hook\" gemini-cli Notification",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "PreCompress": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "conviva-compact",
+            "command": "\"${extensionPath}/scripts/conviva-hook\" gemini-cli PreCompress",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "conviva-turn-end",
+            "command": "\"${extensionPath}/scripts/conviva-hook\" gemini-cli AfterAgent",
+            "timeout": 15000
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "conviva-session-end",
+            "command": "\"${extensionPath}/scripts/conviva-hook\" gemini-cli SessionEnd",
+            "timeout": 15000
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "conviva",
+  "interface": {
+    "displayName": "Conviva"
+  },
+  "plugins": [
+    {
+      "name": "conviva-telemetry",
+      "source": {
+        "source": "local",
+        "path": "./plugins/codex/conviva-telemetry"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

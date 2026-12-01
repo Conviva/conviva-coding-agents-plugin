@@ -1,0 +1,183 @@
+# Changelog
+
+## 1.2.0
+
+**One installer for everything.** `install-conviva-all.sh` installs the hooks
+for every agent found on the machine and turns on each agent's native
+OpenTelemetry traces in the same run. The per-agent installers do the same
+for their one agent.
+
+**Codex now reports token counts.** No Codex hook payload carries usage, and
+the Codex README said there was nothing to read it from. That was wrong: Codex
+logs every session to a rollout file (`transcript_path`), with a
+`token_usage_record` after each model response that includes a running total
+for the turn. `Stop` and `Interrupt` now read that back and emit one backfilled
+`llm` span per turn (`usage.source=rollout`), with input, cache-read,
+cache-write, output and reasoning tokens and `llm.calls`.
+
+Codex counts cached input inside `input_tokens`. The adapter subtracts it, so
+`llm.prompt_tokens` means uncached input on every agent. Cost is emitted only
+when the model is priced through `modelPrices`, because the built-in table
+covers Anthropic models only.
+
+**Codex subagent threads are counted too.** Codex runs its approval guardian
+(and any other subagent) as a separate thread with its own rollout file, so
+those tokens never appeared in the session's rollout. In the sessions measured
+while building this, they were about 3% of all Codex tokens. The turn that spawned the
+thread now reports each subagent turn as its own `llm` span, with
+`subagent.type` (e.g. `guardian`) and `subagent.id`. A hook firing inside a
+subagent thread does not backfill, so nothing is counted twice.
+
+Cursor is unchanged. Neither its hooks nor its local transcripts carry usage.
+
+**The installer now turns on each agent's own OpenTelemetry traces.** Claude
+Code (beta tracing) and Codex are configured to export spans natively to the
+same gateway host and `X-Conviva-Project-Id` the hooks use. Only traces are
+sent: metrics and logs are not. Gemini CLI is opt-in with
+`--native-otel-gemini`, because it cannot export traces alone. Cursor has no
+native OTel. An existing trace setup is never overwritten, and `--uninstall`
+removes only what was written. There is a new `native-otel` subcommand, and
+`doctor` reports whether native export is on for each agent. `--no-native-otel`
+skips all of this.
+
+Native spans do not carry `convID`. See INSTALL.md before relying on them
+showing up in a project.
+
+**Native spans are not scrubbed.** The agent exports them itself, so
+`redact.py`, clipping and the git-remote cleanup apply to hook spans only. With
+content on (the default), Claude Code's native spans include prompts and tool
+details, and Gemini CLI logs prompts. Install with `CONVIVA_TRACE_CONTENT=0` or
+`--no-native-otel` to keep content out of them. `CONVIVA_AGENT_HOOKS_DISABLED`
+stops the hooks only: native traces keep going until
+`native-otel <agent...> --uninstall`. README.md, INSTALL.md and each agent's
+README now describe both approaches side by side.
+
+**`doctor` no longer sends a test span by default.** It now checks the
+configuration only. `doctor --send`, or `install.sh --test-export`, still
+proves export end to end, and each run adds a `conviva-doctor-<agent>` entry
+to the project.
+
+## 1.1.0
+
+**Every agent now reports to a single project by default.** The four plugins
+used to file under four built-in projects, one per agent. They now share one,
+`eeQqMxPxoIZWpHl4OpkY2`, on the same gateway as before
+(`b3507c67da9ed18910bb0be2ff5b03b59adb8204.agw.conviva.com`). Agents are told
+apart by `agent.name`, which is on every span.
+
+`DEFAULT_PROJECT_IDS` is replaced by `DEFAULT_PROJECT_ID` in `config.py`.
+All the overrides are unchanged: `CONVIVA_PROJECT_ID`,
+`CONVIVA_PROJECT_ID_<AGENT>`, `CONVIVA_CUSTOMER_KEY`, `CONVIVA_OTLP_ENDPOINT`
+and the matching config-file keys still win over the defaults.
+
+Because every caller now has a project, `config.resolve()` no longer takes
+`require_project_id`, and spans from an agent the flusher does not recognise
+go to the default project rather than staying spooled.
+
+## 0.3.0
+
+**Prompts and model output are now captured by default.** This is why the UI
+showed turns with no user message on them. The attribute keys were never the
+problem — `input.value`, `output.value`, `gen_ai.input` and `gen_ai.output` are
+the same four `lantern-cc-plugin` writes — but `captureContent` defaulted to
+false, so `Recorder.text_attribute` returned before writing any of them and
+every content slot shipped empty.
+
+A turn with no prompt on it records that work happened and nothing about what it
+was, which is not worth collecting. Capture still goes through `redact.py` and is
+clipped at `maxAttributeChars`. `CONVIVA_TRACE_CONTENT=0` turns it off.
+
+**Spans are attributed to the OS username by default.** Previously identity was
+opt-in, so `cvx.user_id`, `cvx.client_id` and `enduser.id` were absent unless
+`CONVIVA_AGENT_USER_ID` was set — and with nothing on a span saying who ran it,
+a shared project is one anonymous stream that cannot be filtered by person.
+`lantern-cc-plugin` has always defaulted this to the username; both now land on
+the same identity. Set `CONVIVA_AGENT_USER_ID` to something more useful (an
+email) or to `none` to opt out — spelt out because an empty string is folded to
+"unset", which selects the default rather than clearing it.
+
+**The `codingagent.` prefix is gone from attribute keys too.** 0.2.0 dropped it
+from span names and kept it on attributes; it is now gone everywhere.
+
+* `codingagent.tool.use_id` → `tool.use_id`, `codingagent.subagent.type` →
+  `subagent.type`, and so on for every key.
+* `codingagent.agent` → **`agent.name`**, not a bare `agent`, so it cannot
+  collide with `agent.version` in a backend that maps attributes into a nested
+  document.
+* `codingagent.tool.input` / `.output` / `.error` collapsed into the Lantern
+  names `tool.input` / `tool.output` / `tool.error` they used to be aliased
+  onto. One key each now, written once.
+* `codingagent.error.type` became `error.type`, which is the OTel semconv name.
+
+**Event spans kept the prefix through 0.2.0 and now lose it.** `compact`,
+`notification`, `model_switch`, `file.read` and `file.edit` were built as
+`"codingagent." + name` in `Recorder.event`, so 0.2.0's rename missed them. The
+test that guards the rename now checks every span name *and* every attribute
+key, on spans that include these.
+
+Breaking for anything querying the old keys. The flusher still reads
+`codingagent.agent` when routing a spool file written by an older install, so
+an upgrade does not strand spans that were already on disk.
+
+## 0.2.0
+
+**Traces are now rooted at the turn, not the session.** This is why spans other
+than `doctor` did not appear in the dashboard before this release.
+
+A trace is only assembled once its root arrives. The session span is the root of
+nothing until `sessionEnd` fires, and `sessionEnd` fires when the user closes the
+agent — hours later, or never. Every turn and tool span was therefore shipping as
+a child of a span that did not exist yet, and a consumer that waits for a root saw
+nothing at all. Doctor spans were the only roots, and the only thing visible.
+
+Each turn is now the root of its own trace. A turn is the largest unit of work
+guaranteed to finish: it ends when the agent stops replying, seconds to minutes
+after it began. The session span is still emitted, as a separate single-span
+trace, and every span still carries the session id.
+
+Upgrading re-parents spans. Traces that straddle the upgrade will be split.
+
+### Span names lost the `codingagent.` prefix
+
+`codingagent.turn` → `turn`, and likewise `session`, `tool`, `llm`, `subagent`,
+`doctor`. A span name is a label a person reads in a trace view; nothing routes
+or classifies on it. The collector routes on `convID` and the project header,
+the span's role is on `conviva.span_type` / `openinference.span.kind`, and which
+agent produced it is on `codingagent.agent` — so a shared project is still
+filterable without spending the name on it.
+
+**Attribute** names are unchanged and keep the prefix: there it is a namespace,
+and it is what stops `codingagent.tool.input` colliding with the unprefixed
+`tool.input` that Lantern reads off the same span.
+
+### Also fixed
+
+* **Spans stranded in the spool.** Two bugs compounded, and both hit the trace
+  root hardest. A hook that spooled while another flusher held the lock spawned a
+  flusher that exited immediately, leaving its batch for whenever a later hook
+  happened to run; and the 30-second throttle held back the hook that *ends* a
+  turn, which is the one that writes the root. Flushers now re-scan until the
+  spool is empty, a final flush waits up to 10s for the lock, and a batch
+  containing a root bypasses the throttle.
+
+* **Doctor spans counted as turns.** The diagnostic span declared
+  `conviva.span_type = CHAIN`, identical to a real turn, so every `doctor` run
+  injected agent activity that never happened into the dashboard. It now carries
+  `codingagent.diagnostic = true` and no span type.
+
+* **`CERTIFICATE_VERIFY_FAILED` on a Python with no trust store.** A python.org
+  build that never ran *Install Certificates.command* trusts no CA, so every
+  export died on a certificate error while `curl` to the same host worked — which
+  reads as a gateway outage and is in fact a missing file. The exporter now falls
+  back to certifi or the system bundle, `CONVIVA_CA_BUNDLE` overrides it, and
+  `doctor` prints a `tls trust` line. Verification is never disabled and there is
+  no setting to disable it.
+
+### Added
+
+* `conviva-agent-hook flush` — drains the spool in the foreground and reports the
+  count. Previously the only way to push stranded spans was to trigger a hook.
+
+## 0.1.0
+
+First release. Claude Code, Codex, Cursor and Gemini CLI.
