@@ -17,7 +17,7 @@ import sys
 
 from . import adapters
 from . import config as config_module
-from . import log
+from . import log, versions
 from .recorder import Recorder
 
 USAGE = "usage: conviva-agent-hook <%s> [event-name]" % "|".join(adapters.names())
@@ -96,7 +96,10 @@ def _run(argv, stdin):
         agent=adapter.name,
         session_key=session_key,
         logger=logger,
-        agent_version=adapter.agent_version(payload),
+    )
+    # Best effort: a version that cannot be found leaves the attribute absent.
+    recorder.agent_version, recorder.agent_version_source = versions.resolve(
+        adapter, payload, recorder
     )
 
     try:

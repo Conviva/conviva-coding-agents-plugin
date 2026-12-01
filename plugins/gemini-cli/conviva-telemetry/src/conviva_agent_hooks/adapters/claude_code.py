@@ -24,6 +24,12 @@ from .base import Adapter, text_of
 class ClaudeCodeAdapter(Adapter):
     name = "claude-code"
     session_keys = ("session_id",)
+    executables = ("claude",)
+    npm_packages = ("@anthropic-ai/claude-code",)
+
+    def agent_version_from_files(self, payload):
+        # Every transcript line carries the version of the process writing it.
+        return transcript.claude_code_version(payload.get("transcript_path"))
 
     # --- helpers -------------------------------------------------------------
 
@@ -54,14 +60,18 @@ class ClaudeCodeAdapter(Adapter):
             return None
         if found.get("last_uuid"):
             recorder.remember("transcript_uuid", found["last_uuid"])
+        attributes = {
+            "llm.calls": found.get("calls"),
+            "usage.source": "transcript",
+        }
+        if found.get("truncated"):
+            # The scan ran out before reaching this turn's start: a lower bound.
+            attributes["usage.truncated"] = True
         recorder.record_usage(
             model=found.get("model"),
             usage=found["usage"],
             call_key=turn_key + suffix,
-            attributes={
-                "llm.calls": found.get("calls"),
-                "usage.source": "transcript",
-            },
+            attributes=attributes,
         )
         return found
 

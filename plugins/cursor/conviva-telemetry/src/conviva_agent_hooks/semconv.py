@@ -192,6 +192,15 @@ ENDUSER_ID = "enduser.id"
 #: cannot have ``agent`` be a string and an object at once.
 AGENT = "agent.name"
 AGENT_VERSION = "agent.version"
+#: Where ``agent.version`` came from: ``payload``, ``session_file`` (the
+#: transcript or rollout the running process writes) or ``executable`` (what is
+#: installed on PATH, which can lag a long-running session). Not
+#: ``agent.version.source``, for the same nested-document reason as above.
+AGENT_VERSION_SOURCE = "agent.version_source"
+#: Version of this telemetry plugin. Also on the resource as
+#: ``telemetry.sdk.version``; repeated on each span because not every consumer
+#: reads resource attributes.
+PLUGIN_VERSION = "plugin.version"
 CWD = "cwd"
 PERMISSION_MODE = "permission_mode"
 SESSION_SOURCE = "session.source"

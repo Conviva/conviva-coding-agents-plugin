@@ -38,7 +38,18 @@ class Adapter(object):
     def cwd(self, payload):
         return payload.get("cwd") or None
 
+    #: Executable names to trace the agent's version back from, and the npm
+    #: package names that count as the agent's own ``package.json``. See
+    #: :mod:`..versions`.
+    executables = ()
+    npm_packages = ()
+
     def agent_version(self, payload):
+        """The agent's version when the hook payload states it."""
+        return None
+
+    def agent_version_from_files(self, payload):
+        """The running agent's version from a file it writes, or ``None``."""
         return None
 
     def has_handler(self, event):

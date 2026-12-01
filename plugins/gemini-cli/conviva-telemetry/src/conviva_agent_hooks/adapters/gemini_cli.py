@@ -26,6 +26,10 @@ from .base import Adapter, digest_key, text_of
 class GeminiCliAdapter(Adapter):
     name = "gemini-cli"
     session_keys = ("session_id",)
+    # No payload field or session file carries the version; the executable is
+    # the only source.
+    executables = ("gemini",)
+    npm_packages = ("@google/gemini-cli",)
 
     def _turn_key(self, recorder):
         return recorder.recall("turn_key") or "turn-1"

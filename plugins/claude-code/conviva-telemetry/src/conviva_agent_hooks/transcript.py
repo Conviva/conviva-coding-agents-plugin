@@ -46,7 +46,7 @@ def tail_lines(path, max_bytes=_MAX_TAIL_BYTES):
         remainder = b""
         read = 0
         while position > 0 and read < max_bytes:
-            step = min(_CHUNK_BYTES, position)
+            step = min(_CHUNK_BYTES, position, max_bytes - read)
             position -= step
             read += step
             handle.seek(position)
@@ -142,43 +142,105 @@ def last_assistant_usage(path):
     return None
 
 
-def usage_since(path, after_uuid=None, max_entries=400):
-    """Sum usage across assistant entries newer than ``after_uuid``.
+#: How far back :func:`usage_since` may read. Larger than the default because a
+#: single long turn (big file reads, long tool output) can exceed 4 MB, and
+#: lines that cannot matter are skipped without being parsed.
+_MAX_USAGE_TAIL_BYTES = 16 * 1024 * 1024
+
+_TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+
+
+def _message_key(entry):
+    """Identity of the API response an assistant entry belongs to.
+
+    Claude Code writes one transcript line per content block (thinking, text,
+    each ``tool_use``) and repeats the response's full ``usage`` on every one
+    of them, so summing lines counts one request two or three times over.
+    ``message.id`` is the response id and is shared by those lines.
+    """
+    message = entry.get("message")
+    if isinstance(message, dict) and message.get("id"):
+        return "msg:" + str(message["id"])
+    if entry.get("requestId"):
+        return "req:" + str(entry["requestId"])
+    # No id at all: count the line on its own rather than guess.
+    return "line:" + str(entry.get("uuid") or id(entry))
+
+
+def _is_prompt(entry):
+    """A user entry that someone typed, as opposed to a tool result or meta."""
+    if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isSidechain"):
+        return False
+    if "toolUseResult" in entry:
+        return False
+    message = entry.get("message")
+    if not isinstance(message, dict):
+        return False
+    content = message.get("content")
+    if isinstance(content, str):
+        return bool(content.strip())
+    if isinstance(content, list):
+        return any(
+            isinstance(block, dict) and block.get("type") == "text" for block in content
+        )
+    return False
+
+
+def usage_since(path, after_uuid=None, max_bytes=_MAX_USAGE_TAIL_BYTES):
+    """Sum usage over the API calls made since the previous turn ended.
 
     A single Claude Code turn is several API round-trips — one per tool-use
-    cycle — so the turn's real cost is the sum over the entries that turn
-    added, not just the last one. ``after_uuid`` is the entry the previous turn
-    ended on; scanning stops there.
+    cycle — so the turn's real cost is the sum over the responses that turn
+    added, not just the last one. Each response is counted **once**, however
+    many transcript lines it was split across (see :func:`_message_key`).
 
-    Returns ``{"model", "usage", "last_uuid", "calls"}`` or ``None``.
+    Scanning runs newest-first and stops at the first of:
+
+    * ``after_uuid``, the entry the previous ``Stop`` ended on. Anything newer
+      was billed since then, including a turn that was interrupted before its
+      own ``Stop`` could fire.
+    * Without a checkpoint (first turn, resumed session, lost state): the
+      prompt that started the current turn, so earlier history is not
+      attributed to it.
+
+    Subagent (sidechain) entries are skipped; ``SubagentStop`` reports those.
+
+    Returns ``{"model", "usage", "last_uuid", "calls", "truncated"}`` or
+    ``None``. ``truncated`` is true when ``max_bytes`` ran out before either
+    boundary was reached, so the totals are a lower bound.
     """
     if not path or not os.path.isfile(path):
         return None
 
-    totals = {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_tokens": 0,
-        "cache_write_tokens": 0,
-    }
+    marker = after_uuid.encode("utf-8") if after_uuid else None
+    responses = {}
     model = None
     last_uuid = None
-    calls = 0
-    seen = 0
+    bounded = False
 
-    for line in tail_lines(path):
-        seen += 1
-        if seen > max_entries:
-            break
+    for line in tail_lines(path, max_bytes=max_bytes):
+        # Most lines are tool results, attachments and bookkeeping. Parse only
+        # those that could change the answer.
+        if not (
+            last_uuid is None
+            or b'"usage"' in line
+            or b'"user"' in line
+            or (marker is not None and marker in line)
+        ):
+            continue
         entry = _as_json(line)
         if entry is None:
             continue
         uuid = entry.get("uuid")
         if after_uuid and uuid == after_uuid:
+            bounded = True
             break
         if last_uuid is None and uuid:
             last_uuid = uuid
-        if entry.get("type") not in (None, "assistant"):
+        if not after_uuid and _is_prompt(entry):
+            bounded = True
+            break
+        if entry.get("type") not in (None, "assistant") or entry.get("isSidechain"):
             continue
         usage = _find_usage(entry)
         if not usage:
@@ -186,17 +248,45 @@ def usage_since(path, after_uuid=None, max_entries=400):
         normalized = _normalize_usage(usage)
         if not normalized:
             continue
-        calls += 1
-        for key in totals:
-            totals[key] += normalized[key]
+        key = _message_key(entry)
+        previous = responses.get(key)
+        if previous is None:
+            responses[key] = normalized
+        else:
+            # Same response seen again. The counts should be identical; if a
+            # streaming line carried a partial count, keep the larger one.
+            for name in _TOKEN_KEYS:
+                previous[name] = max(previous[name], normalized[name])
         if model is None:
             message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
             model = message.get("model") or entry.get("model")
 
-    if not calls:
+    if not responses:
         return None
+    totals = {name: sum(r[name] for r in responses.values()) for name in _TOKEN_KEYS}
     totals["total_tokens"] = sum(totals.values())
-    return {"model": model, "usage": totals, "last_uuid": last_uuid, "calls": calls}
+    truncated = not bounded and os.path.getsize(path) > max_bytes
+    return {
+        "model": model,
+        "usage": totals,
+        "last_uuid": last_uuid,
+        "calls": len(responses),
+        "truncated": truncated,
+    }
+
+
+def claude_code_version(path, max_bytes=_CHUNK_BYTES // 4):
+    """The Claude Code version stamped on the newest transcript lines."""
+    if not path or not os.path.isfile(path):
+        return None
+    for line in tail_lines(path, max_bytes=max_bytes):
+        if b'"version"' not in line:
+            continue
+        entry = _as_json(line)
+        version = entry.get("version") if entry else None
+        if isinstance(version, str) and version:
+            return version
+    return None
 
 
 def last_user_prompt(path):

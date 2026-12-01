@@ -31,6 +31,18 @@ from .base import Adapter, text_of
 class CodexAdapter(Adapter):
     name = "codex"
     session_keys = ("session_id",)
+    executables = ("codex",)
+    npm_packages = ("@openai/codex",)
+
+    def agent_version_from_files(self, payload):
+        # The rollout's first line, session_meta, records cli_version.
+        path = codex_rollout.find_rollout(
+            session_id=payload.get("session_id"),
+            transcript_path=payload.get("transcript_path"),
+        )
+        meta = codex_rollout.read_meta(path) if path else None
+        version = meta.get("cli_version") if meta else None
+        return version if isinstance(version, str) and version else None
 
     def _base_attributes(self, payload):
         attributes = {}

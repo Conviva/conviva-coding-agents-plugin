@@ -46,12 +46,14 @@ class Recorder(object):
         logger,
         agent_version=None,
         spawn_flusher=True,
+        agent_version_source=None,
     ):
         self.config = config
         self.agent = agent
         self.session_key = session_key
         self.logger = logger
         self.agent_version = agent_version
+        self.agent_version_source = agent_version_source
         #: Tests drive the spool directly and must not fork a process that
         #: tries to reach a real collector.
         self.spawn_flusher = spawn_flusher
@@ -72,8 +74,11 @@ class Recorder(object):
         # bad-events topic rather than reaching the project.
         for name in semconv.SESSION_ID_ATTRIBUTES:
             attributes[name] = self.session_key
+        attributes[semconv.PLUGIN_VERSION] = resource.VERSION
         if self.agent_version:
             attributes[semconv.AGENT_VERSION] = self.agent_version
+            if self.agent_version_source:
+                attributes[semconv.AGENT_VERSION_SOURCE] = self.agent_version_source
         if self.config.user_id:
             attributes[semconv.USER_ID] = self.config.user_id
             attributes[semconv.CVX_USER_ID] = self.config.user_id

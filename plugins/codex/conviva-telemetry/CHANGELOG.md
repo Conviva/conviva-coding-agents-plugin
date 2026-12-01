@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.3.0
+
+**Claude Code token counts are correct.** Claude Code writes one transcript
+line per content block and repeats the response's full usage on each, so a
+turn's `llm` span summed the same tokens two to three times. Usage is now
+counted once per API response (by `message.id`, then `requestId`). The scan no
+longer stops after 400 lines, stops at the previous turn's boundary instead of
+counting earlier history, and skips subagent entries that `SubagentStop`
+already reports. If a turn is longer than 16 MB of transcript, the span is
+marked `usage.truncated=true`. On six real transcripts the totals now match an
+independent count exactly; before, four were 4-18x high and one 21% low.
+
+**Every span says which agent version and plugin version produced it.**
+`agent.version` was set only for Cursor. Claude Code, Codex and Gemini CLI now
+set it too, read from the session file or, failing that, the installed
+executable. `agent.version_source` says which (`payload`, `session_file` or
+`executable`). `plugin.version` repeats `telemetry.sdk.version` on every span.
+
+**Admins can install and update the plugin from a marketplace.** The plugin is
+published at
+[Conviva/conviva-coding-agents-plugin](https://github.com/Conviva/conviva-coding-agents-plugin),
+which is a marketplace for Claude Code, Codex and Cursor and an extension
+source for Gemini CLI. An admin registers it once in managed settings or the
+team dashboard, and users receive updates from it.
+
 ## 1.2.0
 
 **One installer for everything.** `install-conviva-all.sh` installs the hooks

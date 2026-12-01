@@ -79,8 +79,8 @@ That is the whole thing. It prints what it did and finishes by sending one test
 span, so you know it works before you close the terminal:
 
 ```
-Conviva coding-agent telemetry 1.2.0
-Installed 1.2.0 to ~/.conviva/coding-agents/1.2.0
+Conviva coding-agent telemetry 1.3.0
+Installed 1.3.0 to ~/.conviva/coding-agents/1.3.0
 Installed into ~/.cursor/hooks.json
 
 cursor       project eeQqMxPxoIZWpHl4OpkY2

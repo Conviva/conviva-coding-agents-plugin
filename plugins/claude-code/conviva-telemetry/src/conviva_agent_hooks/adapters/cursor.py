@@ -38,6 +38,10 @@ class CursorAdapter(Adapter):
             return str(roots[0])
         return None
 
+    # cursor_version is on every payload, so nothing else is consulted. The
+    # executable fallback covers a payload that ever arrives without it.
+    executables = ("cursor-agent", "cursor")
+
     def agent_version(self, payload):
         return payload.get("cursor_version")
 
