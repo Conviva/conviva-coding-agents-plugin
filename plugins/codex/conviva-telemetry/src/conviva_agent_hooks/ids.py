@@ -49,10 +49,22 @@ def _trace(parts) -> bytes:
     return value if value != _INVALID_TRACE_ID else b"\x00" * 15 + b"\x01"
 
 
-def trace_id(session_key: str) -> bytes:
+def _segment_parts(session_key, segment):
+    # Segment 0 keeps the ids every earlier release derived, so sessions
+    # already in flight across an upgrade are not split.
+    return (session_key,) if not segment else (session_key, "segment", int(segment))
+
+
+def trace_id(session_key: str, segment: int = 0) -> bytes:
     """Trace for session-scoped spans — the session span and anything that
-    arrives with no turn open."""
-    return _trace((session_key,))
+    arrives with no turn open.
+
+    ``segment`` counts how many times this session was recovered as abandoned
+    and then picked up again (a resumed session keeps its id). Each part gets
+    its own session span, so the resumed one cannot collide with the one
+    already emitted.
+    """
+    return _trace(_segment_parts(session_key, segment))
 
 
 def turn_trace_id(session_key: str, turn_key: str) -> bytes:
@@ -78,8 +90,10 @@ def span_id(session_key: str, domain: str, *parts) -> bytes:
     return value if value != _INVALID_SPAN_ID else b"\x00" * 7 + b"\x01"
 
 
-def session_span_id(session_key: str) -> bytes:
+def session_span_id(session_key: str, segment: int = 0) -> bytes:
     """Root span of the session. Derivable from the session id alone."""
+    if segment:
+        return span_id(session_key, "session", "segment", int(segment))
     return span_id(session_key, "session")
 
 

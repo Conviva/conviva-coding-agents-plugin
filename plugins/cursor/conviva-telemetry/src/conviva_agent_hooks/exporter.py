@@ -49,9 +49,18 @@ SYSTEM_CA_BUNDLES = (
 _VERIFY_FAILED = "CERTIFICATE_VERIFY_FAILED"
 
 
+#: The gateway's answer to a body over its size limit. Splitting the batch is
+#: the fix, so this is handled by halving rather than as a failure.
+PAYLOAD_TOO_LARGE = 413
+
+
 class ExportError(Exception):
     def __init__(self, message, retryable=True, status=None, retry_now=None):
         Exception.__init__(self, message)
+        #: How many of the spans passed to :func:`export` were delivered, in
+        #: order, before this failure. Only ``spans[offset:]`` still needs
+        #: sending; resending the rest would duplicate them.
+        self.offset = 0
         #: Worth spooling and trying again on a later flush.
         self.retryable = retryable
         #: Worth trying again *within this export*. Defaults to
@@ -207,56 +216,95 @@ def export(
     timeout=DEFAULT_TIMEOUT,
     attempts=DEFAULT_ATTEMPTS,
     logger=None,
+    stats=None,
 ):
     """Send ``spans`` to the collector.
 
     Returns the number of spans accepted. Raises :class:`ExportError` if a
-    batch could not be delivered, so the caller can spool it again.
+    batch could not be delivered, with ``offset`` saying how many leading
+    spans did get through, so the caller keeps only the rest.
+
+    A request the gateway refuses as too large (413) is split in half and the
+    halves sent instead (action item C3). A span too large on its own is set
+    aside in ``stats["oversized"]`` with its error, and the rest still go.
+
+    ``stats``, if given, also collects ``rejected``: spans the gateway accepted
+    the request for and then dropped (OTLP ``partialSuccess``). Which ones is
+    not reported, so they can only be counted.
     """
+    stats = {} if stats is None else stats
     if not spans:
         return 0
 
     context = ssl_context(config)
     sent = 0
-    for start in range(0, len(spans), MAX_SPANS_PER_REQUEST):
-        batch = spans[start : start + MAX_SPANS_PER_REQUEST]
-        body, content_type = build_body(config, resource_attributes, batch, version)
-
-        headers = dict(config.headers)
-        headers["Content-Type"] = content_type
-        if len(body) >= GZIP_MIN_BYTES:
-            body = gzip.compress(body)
-            headers["Content-Encoding"] = "gzip"
-        headers["Content-Length"] = str(len(body))
-
-        last_error = None
-        for attempt in range(1, attempts + 1):
-            try:
-                _, rejected = _post(config.traces_url, body, headers, timeout, context)
-                if rejected and logger:
-                    # Not retried: the collector rejected these on their
-                    # content, so the same bytes would be rejected again.
-                    logger.warn(
-                        "collector accepted the request but rejected %d of %d span(s); "
-                        "check the project id and that every span carries convID"
-                        % (rejected, len(batch))
-                    )
-                sent += len(batch) - rejected
-                last_error = None
-                break
-            except ExportError as exc:
-                last_error = exc
-                if not exc.retry_now or attempt == attempts:
-                    break
-                # Linear backoff: the flusher is detached but not immortal, and
-                # the spool will retry the whole batch anyway.
-                delay = 0.5 * attempt
-                if logger:
-                    logger.debug(
-                        "export attempt %d/%d failed (%s); retrying in %.1fs"
-                        % (attempt, attempts, exc, delay)
-                    )
-                time.sleep(delay)
-        if last_error is not None:
-            raise last_error
+    done = 0
+    pending = [
+        spans[start : start + MAX_SPANS_PER_REQUEST]
+        for start in range(0, len(spans), MAX_SPANS_PER_REQUEST)
+    ]
+    while pending:
+        batch = pending.pop(0)
+        try:
+            accepted, rejected = _send(
+                config, resource_attributes, batch, version, timeout, attempts,
+                context, logger,
+            )
+        except ExportError as exc:
+            if exc.status == PAYLOAD_TOO_LARGE:
+                if len(batch) > 1:
+                    half = len(batch) // 2
+                    if logger:
+                        logger.debug("batch of %d too large; splitting" % len(batch))
+                    pending[0:0] = [batch[:half], batch[half:]]
+                else:
+                    stats.setdefault("oversized", []).append((batch[0], exc))
+                    done += 1
+                continue
+            exc.offset = done
+            raise
+        sent += accepted
+        done += len(batch)
+        if rejected:
+            stats["rejected"] = stats.get("rejected", 0) + rejected
     return sent
+
+
+def _send(config, resource_attributes, batch, version, timeout, attempts, context, logger):
+    """One request, retried in place. Returns ``(accepted, rejected)``."""
+    body, content_type = build_body(config, resource_attributes, batch, version)
+
+    headers = dict(config.headers)
+    headers["Content-Type"] = content_type
+    if len(body) >= GZIP_MIN_BYTES:
+        body = gzip.compress(body)
+        headers["Content-Encoding"] = "gzip"
+    headers["Content-Length"] = str(len(body))
+
+    last_error = None
+    for attempt in range(1, attempts + 1):
+        try:
+            _, rejected = _post(config.traces_url, body, headers, timeout, context)
+            if rejected and logger:
+                # Not retried: the collector rejected these on their
+                # content, so the same bytes would be rejected again.
+                logger.warn(
+                    "collector accepted the request but rejected %d of %d span(s); "
+                    "check the project id and that every span carries convID"
+                    % (rejected, len(batch))
+                )
+            return len(batch) - rejected, rejected
+        except ExportError as exc:
+            last_error = exc
+            if not exc.retry_now or attempt == attempts:
+                break
+            # Linear backoff: the flusher is detached but not immortal, and
+            # the spool keeps whatever is left for the next run anyway.
+            delay = 0.5 * attempt
+            if logger:
+                logger.debug(
+                    "export attempt %d/%d failed (%s); retrying in %.1fs"
+                    % (attempt, attempts, exc, delay)
+                )
+            time.sleep(delay)
+    raise last_error

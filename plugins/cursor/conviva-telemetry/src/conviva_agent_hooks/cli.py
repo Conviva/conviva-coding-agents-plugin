@@ -176,6 +176,7 @@ def _doctor(argv=()):
             % (exporter.ca_bundle() or "nothing, exports will fail",)
         )
     sys.stderr.write("spooled spans     %d bytes\n" % spool.total_bytes(base))
+    sys.stderr.write("quarantined       %s\n" % _quarantine_line(base))
     if config_module.is_disabled():
         sys.stderr.write("\nhooks are DISABLED via %s\n" % config_module.DISABLED_ENV)
         return 0
@@ -205,6 +206,34 @@ def _doctor(argv=()):
         return 1
     sys.stderr.write("\nexport OK — %d test span(s) accepted\n" % len(wanted))
     return 0
+
+
+def _quarantine_line(config):
+    """Spans the gateway refused and that are waiting to be retried."""
+    from . import quarantine
+
+    held = quarantine.summary(config)
+    parts = []
+    if held["spans"]:
+        import time
+
+        age_hours = (time.time() - (held["oldest_unix"] or time.time())) / 3600
+        statuses = ", ".join(
+            "HTTP %s: %d" % (status, spans) for status, spans in sorted(held["by_status"].items())
+        )
+        parts.append(
+            "%d span(s) refused by the gateway, oldest %.1fh ago (%s); retried "
+            "automatically, at once if the project or endpoint changes"
+            % (held["spans"], age_hours, statuses)
+        )
+    if held["dropped_spans"]:
+        parts.append("%d span(s) LOST because the quarantine was full" % held["dropped_spans"])
+    if held["partially_rejected_spans"]:
+        parts.append(
+            "%d span(s) accepted then discarded by the gateway (partial success)"
+            % held["partially_rejected_spans"]
+        )
+    return "; ".join(parts) if parts else "none"
 
 
 def _doctor_one(agent):

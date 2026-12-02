@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.4.0
+
+**Claude Code's native OTel traces are off by default.** Its spans carry the
+user's prompt only as `user_prompt` and the agent's reply in no span at all
+(only in the `assistant_response` log event, which is not exported), and their
+token counts repeat the hooks', so a dashboard adding both counted every Claude
+Code turn twice. `install.sh --native-otel-claude-code` turns them back on, and
+a reinstall without it removes what an earlier install wrote. Codex stays on by
+default and Gemini CLI stays opt-in.
+
+**Interrupted Claude Code turns are closed.** Pressing Esc fires no `Stop`
+hook, so the turn, its open tools and subagents were never sent and the
+tokens already spent were lost. The next prompt (or `SessionEnd`) now closes
+them as `user_cancelled`, ending them at the last thing the agent did and
+marking `end_time.inferred=true`. The interrupt marker in the transcript is no
+longer mistaken for a prompt, and the turn's tokens are backfilled up to it.
+
+**Tool calls the user refuses are closed as denied.** A rejected Claude Code or
+Codex tool call used to stay open forever. It now ends with
+`permission.decision=denied`, `tool.failure_type=permission_denied` and the time
+the user answered, recognised from the transcript or from Codex's next event.
+
+**Sessions that never end are recovered.** When an agent is killed or the
+machine sleeps through `SessionEnd`, the session is closed after 12 idle hours
+(`CONVIVA_AGENT_ABANDON_AFTER_HOURS` or `abandonAfterHours`): open model calls,
+tools, subagents and turns are sent as `abandoned`, and the session span with
+`session.end_reason=abandoned`. A session resumed afterwards continues as a new
+segment with its own span ids, so nothing is sent twice.
+
+**Spans the gateway refuses are kept, not deleted.** A 4xx from the gateway
+(for example a project without entitlement) used to discard the batch. Those
+spans now go to a quarantine directory (capped at 64 MB) and are retried when
+the endpoint, project or headers change, or after a backoff of 1 to 24 hours.
+`doctor` shows what is held. A batch the gateway calls too large (413) is split
+until it fits, a failure part way through a file keeps only the spans not yet
+sent, and spans rejected through `partialSuccess` are counted.
+
 ## 1.3.0
 
 **Claude Code token counts are correct.** Claude Code writes one transcript

@@ -39,6 +39,7 @@ STATE_DIR_ENV = "CONVIVA_AGENT_STATE_DIR"
 CONFIG_FILE_ENV = "CONVIVA_AGENT_CONFIG"
 USER_ID_ENV = "CONVIVA_AGENT_USER_ID"
 MAX_ATTR_CHARS_ENV = "CONVIVA_AGENT_MAX_ATTRIBUTE_CHARS"
+ABANDON_AFTER_ENV = "CONVIVA_AGENT_ABANDON_AFTER_HOURS"
 CAPTURE_GIT_ENV = "CONVIVA_AGENT_CAPTURE_GIT"
 CAPTURE_FILE_EVENTS_ENV = "CONVIVA_AGENT_CAPTURE_FILE_EVENTS"
 RESOURCE_ATTRS_ENV = "OTEL_RESOURCE_ATTRIBUTES"
@@ -86,6 +87,12 @@ def project_id_env(agent):
 #: attribute contributes so one pathological span cannot blow the collector's
 #: request limit for a whole batch.
 DEFAULT_MAX_ATTRIBUTE_CHARS = 8192
+
+#: A session with no hook for this long is treated as gone: whatever it still
+#: had open is emitted as abandoned. Long enough that an overnight pause is not
+#: mistaken for a crash too often; a session resumed later simply continues as
+#: a new segment.
+DEFAULT_ABANDON_AFTER_HOURS = 12.0
 
 _TRUTHY = {"1", "true", "yes", "on", "enabled"}
 _FALSY = {"0", "false", "no", "off", "disabled"}
@@ -244,6 +251,7 @@ class Config(object):
         max_attribute_chars=DEFAULT_MAX_ATTRIBUTE_CHARS,
         resource_attributes=None,
         model_prices=None,
+        abandon_after_seconds=DEFAULT_ABANDON_AFTER_HOURS * 3600,
         log_level=None,
         ca_bundle=None,
     ):
@@ -273,6 +281,7 @@ class Config(object):
         #: ``{model: {input, output, cache_read?, cache_write?}}`` in USD per
         #: million tokens, overriding the built-in table in :mod:`.pricing`.
         self.model_prices = model_prices or {}
+        self.abandon_after_seconds = abandon_after_seconds
 
     def with_project_id(self, project_id):
         """A copy routed at a different project.
@@ -471,4 +480,29 @@ def resolve(agent=None, env=None, file_values=None):
         ),
         resource_attributes=resource_attributes,
         model_prices=model_prices,
+        abandon_after_seconds=_as_hours(
+            _first(
+                env.get(ABANDON_AFTER_ENV),
+                # JSON gives a number here, which _first would skip.
+                _number_text(file_values.get("abandonAfterHours")),
+            ),
+            DEFAULT_ABANDON_AFTER_HOURS,
+        ),
     )
+
+
+def _number_text(value):
+    if isinstance(value, bool):
+        return None
+    return str(value) if isinstance(value, (int, float)) else value
+
+
+def _as_hours(value, default):
+    """Hours → seconds. Anything unusable, or not positive, gives the default."""
+    try:
+        hours = float(value)
+    except (TypeError, ValueError):
+        hours = default
+    if not hours > 0:
+        hours = default
+    return hours * 3600

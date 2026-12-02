@@ -8,8 +8,8 @@ It works in two ways at once:
 
 - **Hooks** (every agent): the plugin turns the agent's hook events into spans,
   and scrubs credentials before sending.
-- **Native OpenTelemetry** (Claude Code and Codex; Gemini CLI with
-  `--native-otel-gemini`; Cursor has none): the installer turns on the agent's
+- **Native OpenTelemetry** (Codex; Claude Code with `--native-otel-claude-code`;
+  Gemini CLI with `--native-otel-gemini`; Cursor has none): the installer turns on the agent's
   own trace export and points it at the same place. These spans add request
   latency, time to first token and retries. They are sent by the agent
   directly, so the plugin's credential scrubbing does not apply to them. See
@@ -79,8 +79,8 @@ That is the whole thing. It prints what it did and finishes by sending one test
 span, so you know it works before you close the terminal:
 
 ```
-Conviva coding-agent telemetry 1.3.0
-Installed 1.3.0 to ~/.conviva/coding-agents/1.3.0
+Conviva coding-agent telemetry 1.4.0
+Installed 1.4.0 to ~/.conviva/coding-agents/1.4.0
 Installed into ~/.cursor/hooks.json
 
 cursor       project eeQqMxPxoIZWpHl4OpkY2
@@ -138,7 +138,7 @@ startup phases. The installer turns this on and sends it to the same
 
 | Agent | File | What is written |
 |---|---|---|
-| Claude Code | `~/.claude/settings.json` | `env`: `CLAUDE_CODE_ENABLE_TELEMETRY`, `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`, `OTEL_TRACES_EXPORTER=otlp`, `OTEL_EXPORTER_OTLP_TRACES_{ENDPOINT,PROTOCOL,HEADERS}`, `OTEL_RESOURCE_ATTRIBUTES`; `OTEL_METRICS_EXPORTER`/`OTEL_LOGS_EXPORTER=none` if you have not set them; `OTEL_LOG_USER_PROMPTS`/`OTEL_LOG_TOOL_DETAILS` unless `CONVIVA_TRACE_CONTENT=0` |
+| Claude Code | `~/.claude/settings.json` | **Only with `--native-otel-claude-code`**, because its spans carry no agent reply (see below). `env`: `CLAUDE_CODE_ENABLE_TELEMETRY`, `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`, `OTEL_TRACES_EXPORTER=otlp`, `OTEL_EXPORTER_OTLP_TRACES_{ENDPOINT,PROTOCOL,HEADERS}`, `OTEL_RESOURCE_ATTRIBUTES`; `OTEL_METRICS_EXPORTER`/`OTEL_LOGS_EXPORTER=none` if you have not set them; `OTEL_LOG_USER_PROMPTS`/`OTEL_LOG_TOOL_DETAILS` unless `CONVIVA_TRACE_CONTENT=0` |
 | Codex CLI | `~/.codex/config.toml` | A marked block at the top: `otel.trace_exporter` (OTLP/HTTP, full traces URL) and `otel.span_attributes` |
 | Gemini CLI | `~/.gemini/settings.json` | **Only with `--native-otel-gemini`.** A `telemetry` object. Gemini cannot export traces without also exporting logs and metrics, so it is off by default. |
 | Cursor | — | No native OpenTelemetry; hooks only. |
@@ -149,6 +149,13 @@ session. They carry the agent's own session attribute (`session.id` for Claude
 Code, `conversation.id` for Codex), **not `convID`**. None of these agents can
 be configured to add a per-session attribute. Native spans therefore only show
 up in a project if the gateway routes on those attributes.
+
+**Why Claude Code's is off by default.** Its spans hold the user's prompt only
+in a `user_prompt` attribute, and the agent's reply in no span (only in a log
+event, and logs are not exported). Its token counts repeat the hooks', so a view
+that adds both counts every turn twice. The hook spans carry prompt and reply
+on `input.value` / `output.value`. A reinstall without the flag removes what an
+earlier install wrote.
 
 Claude Code's tracing is a beta feature: span names and attributes can change
 between releases. Restart the agent after installing, because both agents read
@@ -166,6 +173,7 @@ and restores it on uninstall. What was written is recorded in
 ```sh
 ./install.sh --no-native-otel        # hooks only
 ./install.sh --native-otel-gemini    # include Gemini CLI
+./install.sh --native-otel-claude-code   # include Claude Code
 PYTHONPATH=~/.conviva/coding-agents/current/src python3 -m conviva_agent_hooks native-otel claude-code --uninstall
 ```
 
@@ -282,7 +290,19 @@ shell profile — so `export …` in `.zshrc` is invisible to it. Put settings i
 Environment variables still win where both are set. The other keys are
 `projectId`, `projectIds` (per agent, e.g. `{"cursor": "…"}`), `customerKey`,
 `endpoint`, `captureGit`, `serviceName`, `stateDir`, `caBundle`,
-`maxAttributeChars` and `modelPrices`.
+`maxAttributeChars`, `modelPrices` and `abandonAfterHours`.
+
+`abandonAfterHours` (default 12, or `CONVIVA_AGENT_ABANDON_AFTER_HOURS`) is how
+long a session can go without any hook before it is treated as gone: a crash,
+a killed process, a closed terminal or a sleeping laptop all end a session
+without telling anyone. Whatever it still had open is then sent, marked
+`abandoned`. A session picked up again later simply carries on as a new part
+with its own session span.
+
+If `doctor` reports **quarantined** spans, the gateway refused them, usually
+because the project id is wrong or not yet entitled. Fix the project id (or
+have the project enabled) and they are sent automatically: at once after a
+configuration change, otherwise within a day.
 
 ## Where the data goes
 

@@ -149,6 +149,23 @@ class CodexAdapter(Adapter):
 
         recorder.remember("subagent_usage_reported", {"turn": turn_key, "usage": already})
 
+    def _close_refused_tools(self, recorder, turn_key):
+        """Close permission waits the user said No to (action item A2).
+
+        Codex's ``PermissionRequest`` has no ``tool_use_id``, so the wait sits
+        under a name-based placeholder until ``PreToolUse`` adopts it. A
+        refused call never reaches ``PreToolUse``; a placeholder still there
+        when the turn is over is a refusal.
+        """
+        recorder.close_refused_tools(
+            {
+                key: None
+                for key in recorder.open_tools(turn_key)
+                if key.startswith(_PERMISSION_PREFIX)
+            },
+            signal="unanswered",
+        )
+
     # --- session -------------------------------------------------------------
 
     def on_session_start(self, payload, recorder):
@@ -170,7 +187,10 @@ class CodexAdapter(Adapter):
     # --- turns ---------------------------------------------------------------
 
     def on_user_prompt_submit(self, payload, recorder):
+        previous = recorder.recall("turn_key")
         turn_key = self._turn_key(payload, recorder)
+        if previous and previous != turn_key:
+            self._close_refused_tools(recorder, previous)
         recorder.remember("turn_key", turn_key)
         recorder.turn_start(
             turn_key,
@@ -180,6 +200,7 @@ class CodexAdapter(Adapter):
 
     def on_stop(self, payload, recorder):
         turn_key = self._turn_key(payload, recorder)
+        self._close_refused_tools(recorder, turn_key)
         self._backfill_usage(payload, recorder, turn_key)
         recorder.turn_end(
             turn_key,
@@ -191,6 +212,7 @@ class CodexAdapter(Adapter):
 
     def on_interrupt(self, payload, recorder):
         turn_key = self._turn_key(payload, recorder)
+        self._close_refused_tools(recorder, turn_key)
         # Responses that completed before the interrupt were still billed.
         self._backfill_usage(payload, recorder, turn_key)
         recorder.turn_end(
@@ -277,9 +299,12 @@ def _tool_key(payload):
     return payload.get("tool_use_id") or (payload.get("tool_name") or "tool")
 
 
+_PERMISSION_PREFIX = "permission/"
+
+
 def _permission_key(payload):
     """Name-derived slot for a permission wait that has no ``tool_use_id`` yet."""
-    return "permission/" + (payload.get("tool_name") or "tool")
+    return _PERMISSION_PREFIX + (payload.get("tool_name") or "tool")
 
 
 def _tool_detail(payload):

@@ -167,26 +167,54 @@ def _message_key(entry):
     return "line:" + str(entry.get("uuid") or id(entry))
 
 
-def _is_prompt(entry):
-    """A user entry that someone typed, as opposed to a tool result or meta."""
+#: What Claude Code writes as a user entry when Esc stops a turn. It is the
+#: only trace an interrupt leaves: no ``Stop`` hook fires for that turn.
+#: Seen as ``[Request interrupted by user]`` and ``… for tool use]``.
+_INTERRUPT_MARKER = "[Request interrupted by user"
+
+
+def _user_texts(entry):
+    """The text blocks of a main-loop user entry, or ``None`` if it is not one."""
     if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isSidechain"):
-        return False
+        return None
     if "toolUseResult" in entry:
-        return False
+        return None
     message = entry.get("message")
     if not isinstance(message, dict):
-        return False
+        return None
     content = message.get("content")
     if isinstance(content, str):
-        return bool(content.strip())
+        return [content]
     if isinstance(content, list):
-        return any(
-            isinstance(block, dict) and block.get("type") == "text" for block in content
-        )
-    return False
+        return [
+            block.get("text") or ""
+            for block in content
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+    return None
 
 
-def usage_since(path, after_uuid=None, max_bytes=_MAX_USAGE_TAIL_BYTES):
+def _is_interrupt(entry):
+    """The marker Claude Code leaves when the user stops a turn."""
+    texts = [text.strip() for text in (_user_texts(entry) or ()) if text.strip()]
+    return bool(texts) and all(text.startswith(_INTERRUPT_MARKER) for text in texts)
+
+
+def _is_prompt(entry):
+    """A user entry that someone typed, as opposed to a tool result or meta.
+
+    The interrupt marker is a user entry with text too, but it ends a turn
+    rather than starting one, so it is not a prompt.
+    """
+    texts = _user_texts(entry)
+    if not texts or not any(text.strip() for text in texts):
+        return False
+    return not _is_interrupt(entry)
+
+
+def usage_since(
+    path, after_uuid=None, max_bytes=_MAX_USAGE_TAIL_BYTES, skip_newest_prompt=False
+):
     """Sum usage over the API calls made since the previous turn ended.
 
     A single Claude Code turn is several API round-trips — one per tool-use
@@ -205,9 +233,19 @@ def usage_since(path, after_uuid=None, max_bytes=_MAX_USAGE_TAIL_BYTES):
 
     Subagent (sidechain) entries are skipped; ``SubagentStop`` reports those.
 
-    Returns ``{"model", "usage", "last_uuid", "calls", "truncated"}`` or
-    ``None``. ``truncated`` is true when ``max_bytes`` ran out before either
-    boundary was reached, so the totals are a lower bound.
+    ``skip_newest_prompt`` is for closing a turn that was interrupted, from the
+    ``UserPromptSubmit`` of the turn after it. By then the transcript may
+    already hold the new prompt, which would otherwise end the scan before it
+    reached the interrupted turn's responses. A prompt met before any response
+    or interrupt marker is that new prompt and is stepped over once. Pass the
+    new prompt's text instead of ``True`` to step over it only on a match.
+
+    Returns ``{"model", "usage", "last_uuid", "calls", "truncated",
+    "interrupted"}`` or ``None``. ``usage`` is ``None`` when the range held no
+    billed response. ``truncated`` is true when ``max_bytes`` ran out before
+    either boundary was reached, so the totals are a lower bound.
+    ``interrupted`` is true when the range holds Claude Code's interrupt
+    marker.
     """
     if not path or not os.path.isfile(path):
         return None
@@ -217,6 +255,9 @@ def usage_since(path, after_uuid=None, max_bytes=_MAX_USAGE_TAIL_BYTES):
     model = None
     last_uuid = None
     bounded = False
+    interrupted = False
+    skip_prompt = bool(skip_newest_prompt)
+    skip_text = skip_newest_prompt.strip() if isinstance(skip_newest_prompt, str) else None
 
     for line in tail_lines(path, max_bytes=max_bytes):
         # Most lines are tool results, attachments and bookkeeping. Parse only
@@ -237,7 +278,15 @@ def usage_since(path, after_uuid=None, max_bytes=_MAX_USAGE_TAIL_BYTES):
             break
         if last_uuid is None and uuid:
             last_uuid = uuid
+        if _is_interrupt(entry):
+            interrupted = True
+            continue
         if not after_uuid and _is_prompt(entry):
+            skip_prompt, skipping = False, skip_prompt and not responses and not interrupted
+            if skipping and skip_text is not None:
+                skipping = "\n".join(_user_texts(entry)).strip() == skip_text
+            if skipping:
+                continue
             bounded = True
             break
         if entry.get("type") not in (None, "assistant") or entry.get("isSidechain"):
@@ -261,10 +310,12 @@ def usage_since(path, after_uuid=None, max_bytes=_MAX_USAGE_TAIL_BYTES):
             message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
             model = message.get("model") or entry.get("model")
 
-    if not responses:
+    if not responses and not interrupted:
         return None
-    totals = {name: sum(r[name] for r in responses.values()) for name in _TOKEN_KEYS}
-    totals["total_tokens"] = sum(totals.values())
+    totals = None
+    if responses:
+        totals = {name: sum(r[name] for r in responses.values()) for name in _TOKEN_KEYS}
+        totals["total_tokens"] = sum(totals.values())
     truncated = not bounded and os.path.getsize(path) > max_bytes
     return {
         "model": model,
@@ -272,7 +323,86 @@ def usage_since(path, after_uuid=None, max_bytes=_MAX_USAGE_TAIL_BYTES):
         "last_uuid": last_uuid,
         "calls": len(responses),
         "truncated": truncated,
+        "interrupted": interrupted,
     }
+
+
+#: Tool results Claude Code writes when the user answers No to a permission
+#: prompt. The first is the model-facing text; the second is ``toolUseResult``.
+_REJECTION_MARKERS = (
+    "The user doesn't want to proceed with this tool use",
+    "User rejected tool use",
+)
+
+
+def is_rejection(text):
+    """Whether a tool result or error is Claude Code's 'user said No'."""
+    return isinstance(text, str) and any(marker in text for marker in _REJECTION_MARKERS)
+
+
+def _timestamp_nanos(value):
+    """``2026-11-25T17:27:22.707Z`` → Unix nanoseconds, or ``None``."""
+    if not isinstance(value, str) or not value:
+        return None
+    from datetime import datetime
+
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return int(parsed.timestamp() * 1_000_000_000)
+
+
+def _result_text(block):
+    content = block.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            part.get("text") or ""
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+    return ""
+
+
+def tool_results(path, tool_use_ids, max_bytes=_CHUNK_BYTES * 4):
+    """What the transcript says became of each tool call in ``tool_use_ids``.
+
+    Returns ``{tool_use_id: {"rejected": bool, "is_error": bool, "at": nanos}}``
+    for the ids that have a result. A tool the user refused has a result even
+    though no ``PostToolUse`` fired for it, and ``at`` is when the refusal was
+    written, which is when the wait for approval ended.
+    """
+    wanted = {key for key in tool_use_ids if key}
+    found = {}
+    if not wanted or not path or not os.path.isfile(path):
+        return found
+    for line in tail_lines(path, max_bytes=max_bytes):
+        if len(found) == len(wanted):
+            break
+        if b'"tool_result"' not in line:
+            continue
+        entry = _as_json(line)
+        if entry is None or entry.get("type") != "user":
+            continue
+        message = entry.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        summary = entry.get("toolUseResult")
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            key = block.get("tool_use_id")
+            if key not in wanted or key in found:
+                continue
+            found[key] = {
+                "rejected": is_rejection(_result_text(block)) or is_rejection(summary),
+                "is_error": bool(block.get("is_error")),
+                "at": _timestamp_nanos(entry.get("timestamp")),
+            }
+    return found
 
 
 def claude_code_version(path, max_bytes=_CHUNK_BYTES // 4):
@@ -295,7 +425,7 @@ def last_user_prompt(path):
         return None
     for line in tail_lines(path, max_bytes=_CHUNK_BYTES * 4):
         entry = _as_json(line)
-        if entry is None or entry.get("type") != "user":
+        if entry is None or entry.get("type") != "user" or _is_interrupt(entry):
             continue
         message = entry.get("message")
         if not isinstance(message, dict):

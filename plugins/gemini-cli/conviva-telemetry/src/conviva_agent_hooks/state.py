@@ -63,6 +63,24 @@ def _empty():
     }
 
 
+def list_paths(config):
+    """Every session state file, without lock or temp files."""
+    try:
+        names = os.listdir(config.sessions_dir)
+    except OSError:
+        return []
+    return [
+        os.path.join(config.sessions_dir, name)
+        for name in names
+        if name.endswith(".json") and not name.startswith(".")
+    ]
+
+
+def read_path(path):
+    """Read one state file by path, unlocked."""
+    return _read_unlocked(path)
+
+
 def path_for(config, session_key: str) -> str:
     return os.path.join(config.sessions_dir, safe_name(session_key) + ".json")
 
@@ -103,12 +121,17 @@ def _atomic_write(path, data):
         raise
 
 
-def update(config, session_key: str, mutate):
+def update(config, session_key: str, mutate, write_if_none=True):
     """Apply ``mutate(state)`` under an exclusive lock and persist the result.
 
     ``mutate`` may return a value; it is passed back to the caller alongside the
     new state, which is how callers retrieve things the mutation computed (a
     tool's start time, say) without a second read.
+
+    With ``write_if_none=False`` a mutation that returns ``None`` is treated as
+    a look and nothing is written, so ``updated_unix`` is left alone. The idle
+    sweep depends on that: rewriting every file it inspects would stop any of
+    them ever looking idle.
     """
     path = path_for(config, session_key)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -128,6 +151,8 @@ def update(config, session_key: str, mutate):
     try:
         state = _read_unlocked(path)
         result = mutate(state)
+        if result is None and not write_if_none:
+            return state, None
         state["session_key"] = session_key
         state["updated_unix"] = int(time.time())
         _atomic_write(path, state)
@@ -156,6 +181,8 @@ def prune(config, older_than=STALE_AFTER_SECONDS):
 
     Agents get killed, machines get rebooted, and ``SessionEnd`` is best-effort
     on every one of the four. Without this the sessions directory grows forever.
+    Anything still open in such a session has normally been emitted by
+    :mod:`.recovery` long before this runs; what is left is its tombstone.
     """
     directory = config.sessions_dir
     cutoff = time.time() - older_than

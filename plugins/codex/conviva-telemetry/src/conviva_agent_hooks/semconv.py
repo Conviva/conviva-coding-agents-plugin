@@ -89,6 +89,9 @@ class TerminationReason:
     FATAL_TOOL_ERROR = "fatal_tool_error"
     TIMEOUT = "timeout"
     USER_CANCELLED = "user_cancelled"
+    #: The agent went away without a session end (crash, kill, closed window,
+    #: sleep) and the work was recovered later from what state still held.
+    ABANDONED = "abandoned"
 
 
 # --- OpenTelemetry GenAI + VCS semconv --------------------------------------
@@ -246,6 +249,22 @@ TRUNCATED_SUFFIX = ".truncated"
 #: Marks spans reconstructed from a transcript after the fact (matrix item 42)
 #: rather than observed live. Their timings come from transcript stamps.
 BACKFILLED = "backfilled"
+
+#: Set when a span was closed by a later hook because its own closing hook
+#: never fired (an interrupted turn, say). Its end time is the last moment the
+#: agent was seen doing anything, not an observed end.
+END_INFERRED = "end_time.inferred"
+
+#: How a turn closed without its ``Stop`` was recognized as cancelled:
+#: ``transcript_marker`` when Claude Code recorded the interrupt, or
+#: ``next_prompt`` / ``session_end`` when only the later event says so.
+TURN_CANCEL_SIGNAL = "turn.cancel_signal"
+
+#: How a refused tool call was recognized when no hook reported the refusal:
+#: ``transcript`` when Claude Code's tool result says the user said No,
+#: ``unanswered`` when the call was still waiting for approval when its turn
+#: ended.
+PERMISSION_DECISION_SIGNAL = "permission.decision_signal"
 
 #: Consulted by :func:`content_aliases`. Defined here, below every name it
 #: refers to, so the table cannot reference an attribute that does not exist.

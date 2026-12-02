@@ -1,6 +1,6 @@
 {
   "name": "conviva-telemetry",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Exports Claude Code session, turn, tool and token telemetry to the Conviva collector as OTLP traces.",
   "author": {
     "name": "Conviva"

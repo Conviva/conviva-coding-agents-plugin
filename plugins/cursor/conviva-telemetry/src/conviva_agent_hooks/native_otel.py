@@ -10,6 +10,14 @@ the hooks moves these too.
 **Traces only.** The gateway is only known to accept ``/v1/traces``, so metrics
 and logs are never pointed at it.
 
+**Claude Code is opt-in** (``install.sh --native-otel-claude-code``), and a
+reinstall without the flag removes what an earlier install wrote. Checked
+against Claude Code 2.1.334: its spans hold the user's prompt only as
+``user_prompt`` and the agent's reply nowhere (that is in the
+``assistant_response`` *log* event, and logs are not exported), so they add
+latency and token counts without the conversation, and those tokens duplicate
+the ones the hooks backfill from the transcript.
+
 =============  ===========================  ==================================
 agent          where                        how
 =============  ===========================  ==================================

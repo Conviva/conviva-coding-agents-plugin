@@ -15,7 +15,7 @@ import sys
 import time
 
 from . import config as config_module
-from . import exporter, log, resource, semconv, spool
+from . import exporter, log, quarantine, recovery, resource, semconv, spool
 
 #: What :data:`semconv.AGENT` was called before 0.3.0. A spool file written by
 #: an older install can still be sitting on disk when the new one runs, and a
@@ -90,41 +90,121 @@ def _drain_file(config, path, logger, file_values=None):
         spool.discard(path)
         return 0, True
 
+    agent = _agent_of(spans)
+    config = _routed(config, agent, file_values)
+    stats = {}
+    try:
+        sent = _export(config, agent, spans, logger, stats)
+    except exporter.ExportError as exc:
+        # Whatever went out before the failure stays out; only the rest is
+        # kept, or the next attempt would deliver those spans twice.
+        remaining = spans[exc.offset:]
+        if exc.retryable:
+            logger.warn("export failed, will retry: %s" % (exc,))
+            if exc.offset:
+                spool.write_spans(path, remaining)
+            spool.restore(path)
+            return 0, False
+        # 400/401/403 will fail identically however often the same bytes are
+        # sent, so they leave the spool — but for the quarantine, not the bin.
+        quarantine.put(config, _stem(path), remaining, exc, agent=agent)
+        logger.error(
+            "collector refused %d span(s); quarantined for retry: %s" % (len(remaining), exc)
+        )
+        spool.discard(path)
+        return 0, True
+    finally:
+        quarantine.count(config, "partially_rejected_spans", stats.get("rejected", 0))
+        _quarantine_oversized(config, path, agent, stats, logger)
+
+    spool.discard(path)
+    logger.debug("exported %d span(s)" % sent)
+    return sent, True
+
+
+def _stem(path):
+    return os.path.basename(spool.original_path(path))[: -len(spool.SPOOL_SUFFIX)]
+
+
+def _quarantine_oversized(config, path, agent, stats, logger):
+    """Spans too large to send even alone; kept, since a limit can be raised."""
+    for span, error in stats.pop("oversized", ()):
+        quarantine.put(config, _stem(path) + "-oversized", [span], error, agent=agent)
+        logger.error("a span is too large for the gateway even alone; quarantined: %s" % error)
+
+
+def _agent_of(spans):
     # Spool files are named per session, and a session belongs to one agent, so
     # the agent name is uniform within a file.
-    agent = None
     for span in spans:
         attributes = span.get("attributes") or {}
         agent = attributes.get(semconv.AGENT) or attributes.get(_LEGACY_AGENT_ATTRIBUTE)
         if agent:
-            break
+            return agent
+    return None
 
+
+def _routed(config, agent, file_values):
     # Every agent shares one project by default, but any of them can be routed
     # elsewhere with CONVIVA_PROJECT_ID_<AGENT>, and this flusher drains
     # whatever is on disk regardless of which hook spawned it, so the routing
     # header is decided per file rather than once at startup.
     project_id = config_module.resolve_project_id(agent, file_values=file_values)
-    config = config.with_project_id(project_id)
+    return config.with_project_id(project_id)
 
+
+def _export(config, agent, spans, logger, stats):
     attributes = resource.build(config, agent=agent)
-    try:
-        sent = exporter.export(
-            config, attributes, spans, version=resource.VERSION, logger=logger
-        )
-    except exporter.ExportError as exc:
-        if exc.retryable:
-            logger.warn("export failed, will retry: %s" % (exc,))
-            spool.restore(path)
-            return 0, False
-        # 400/401/403 will fail identically forever — retrying would just
-        # wedge the spool behind a batch that can never leave.
-        logger.error("dropping %d span(s), collector rejected them: %s" % (len(spans), exc))
-        spool.discard(path)
-        return 0, True
+    return exporter.export(
+        config, attributes, spans, version=resource.VERSION, logger=logger, stats=stats
+    )
 
-    spool.discard(path)
-    logger.debug("exported %d span(s)" % sent)
-    return sent, True
+
+def _retry_quarantine(config, logger, file_values, deadline):
+    """Try quarantined batches whose config changed or whose backoff ran out."""
+    sent = 0
+
+    def config_for(agent):
+        return _routed(config, agent, file_values)
+
+    for path in quarantine.batches(config):
+        if time.time() > deadline:
+            break
+        why = quarantine.due(config_for, path)
+        if not why:
+            continue
+        spans = spool.read_spans(path)
+        if not spans:
+            quarantine.remove(path)
+            continue
+        agent = quarantine.agent_of(path) or _agent_of(spans)
+        routed = config_for(agent)
+        stats = {}
+        try:
+            sent += _export(routed, agent, spans, logger, stats)
+        except exporter.ExportError as exc:
+            remaining = spans[exc.offset:]
+            if exc.retryable:
+                # The gateway is unreachable, which says nothing about whether
+                # it would accept these. Keep the batch as it is.
+                if exc.offset:
+                    spool.write_spans(path, remaining)
+                break
+            quarantine.refused_again(routed, path, remaining, exc)
+            logger.debug("quarantined batch refused again (%s): %s" % (why, exc))
+            continue
+        finally:
+            quarantine.count(config, "partially_rejected_spans", stats.get("rejected", 0))
+            oversized = stats.pop("oversized", ())
+        if oversized:
+            # Still too large: keep just those, backed off further.
+            quarantine.refused_again(routed, path, [span for span, _ in oversized],
+                                     oversized[0][1])
+            sent += len(spans) - len(oversized)
+            continue
+        logger.warn("delivered %d quarantined span(s) (%s)" % (len(spans), why))
+        quarantine.remove(path)
+    return sent
 
 
 def run(final=False):
@@ -154,6 +234,12 @@ def run(final=False):
         # Marked up front, not on success: the point is to rate-limit how often
         # hooks spawn a flusher, and a failed attempt still counts as an attempt.
         spool.mark_flushed(config)
+        # Sessions that went away without SessionEnd, spooled here so this
+        # same run sends them.
+        try:
+            recovery.sweep(config, logger, file_values=file_values)
+        except Exception as exc:
+            logger.debug("recovery sweep failed: %s" % (exc,))
         spool.enforce_cap(config)
 
         # Files a dead flusher left claimed, before new work.
@@ -193,6 +279,14 @@ def run(final=False):
                     failed.add(os.path.basename(path))
             if not progressed:
                 break
+
+        # Last, so a live session's spans are never held up behind batches
+        # that may be refused again.
+        if time.time() < deadline:
+            try:
+                sent += _retry_quarantine(config, logger, file_values, deadline)
+            except Exception as exc:
+                logger.debug("quarantine retry failed: %s" % (exc,))
 
         if final:
             spool.enforce_cap(config)

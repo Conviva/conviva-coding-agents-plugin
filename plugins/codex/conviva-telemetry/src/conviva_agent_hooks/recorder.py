@@ -37,6 +37,40 @@ def now_nanos():
     return time.time_ns()
 
 
+def _touch(current, stamp):
+    """Note that the agent did something at ``stamp``.
+
+    A turn that is cut off never gets its closing hook, so the only honest end
+    time it can be given later is the last moment anything was seen.
+    """
+    previous = current.get("last_activity_unix_nano") or 0
+    current["last_activity_unix_nano"] = max(previous, stamp)
+    # The first thing that happens after a permission prompt is the closest
+    # stand-in for when it was answered, if the call never reports back.
+    for record in (current.get("tools") or {}).values():
+        requested = record.get("requested")
+        if requested and not record.get("answered") and stamp > requested:
+            record["answered"] = stamp
+
+
+def _name_from_placeholder(tool_key):
+    """``permission/shell`` → ``shell``: Codex's pre-``PreToolUse`` slot."""
+    if isinstance(tool_key, str) and tool_key.startswith("permission/"):
+        return tool_key[len("permission/"):] or "unknown"
+    return "unknown"
+
+
+def _has_open_work(session_state):
+    """Whether a session holds anything that was never emitted."""
+    return bool(
+        session_state.get("started_unix_nano")
+        or session_state.get("turns")
+        or session_state.get("tools")
+        or session_state.get("subagents")
+        or session_state.get("llm")
+    )
+
+
 class Recorder(object):
     def __init__(
         self,
@@ -57,9 +91,29 @@ class Recorder(object):
         #: Tests drive the spool directly and must not fork a process that
         #: tries to reach a real collector.
         self.spawn_flusher = spawn_flusher
-        self.trace_id = ids.trace_id(session_key)
-        self.session_span_id = ids.session_span_id(session_key)
+        self._segment = None
         self._pending = []
+
+    # --- session identity ----------------------------------------------------
+
+    @property
+    def segment(self):
+        """Times this session was recovered as abandoned and then resumed."""
+        if self._segment is None:
+            try:
+                value = state.read(self.config, self.session_key).get("session_segment")
+                self._segment = int(value or 0)
+            except (TypeError, ValueError):
+                self._segment = 0
+        return self._segment
+
+    @property
+    def trace_id(self):
+        return ids.trace_id(self.session_key, self.segment)
+
+    @property
+    def session_span_id(self):
+        return ids.session_span_id(self.session_key, self.segment)
 
     # --- attribute plumbing --------------------------------------------------
 
@@ -237,15 +291,42 @@ class Recorder(object):
             current["git"] = git or current.get("git")
             current["session_attributes"] = dict(attributes or {})
 
-        state.update(self.config, self.session_key, mutate)
         # A good moment to sweep abandoned sessions: once per session, off the
-        # per-tool-call path.
+        # per-tool-call path. Before this session's own update, so that a
+        # session resumed after a long idle is recovered and then continues as
+        # a new segment instead of stretching one span across the gap.
+        from . import recovery
+
+        recovery.sweep(self.config, self.logger)
+        self._segment = None
+        state.update(self.config, self.session_key, mutate)
         state.prune(self.config)
 
     def session_end(self, attributes=None, reason=None, termination=None):
         """Emit the root span and retire the session's state."""
         session_state = state.read(self.config, self.session_key)
 
+        if session_state.get("recovered_unix") and not session_state.get("started_unix_nano"):
+            # Everything this session did was already emitted by recovery, and
+            # nothing happened since. A second, empty session span would only
+            # count the same session twice.
+            self.flush(final=True)
+            state.discard(self.config, self.session_key)
+            return
+
+        # Tools still marked open at session end never got their closing hook —
+        # the agent was interrupted or killed. Emit them so the work is not
+        # invisible, flagged so nobody reads the duration as a real one.
+        for tool_key, record in (session_state.get("tools") or {}).items():
+            self._close_orphan_tool(tool_key, record, session_state)
+
+        merged = dict(attributes or {})
+        merged.update(resource.process_attributes())
+        self._emit_session(session_state, None, merged, reason, termination)
+        self.flush(final=True)
+        state.discard(self.config, self.session_key)
+
+    def _emit_session(self, session_state, end, attributes, reason, termination):
         merged = dict(session_state.get("session_attributes") or {})
         merged.update(attributes or {})
         merged[semconv.CHAIN_ITERATION_COUNT] = session_state.get("turn_count", 0)
@@ -260,25 +341,99 @@ class Recorder(object):
         if session_state.get("model"):
             merged[semconv.LLM_MODEL] = session_state["model"]
         merged.update(gitinfo.attributes(session_state.get("git")))
-        merged.update(resource.process_attributes())
-
-        # Tools still marked open at session end never got their closing hook —
-        # the agent was interrupted or killed. Emit them so the work is not
-        # invisible, flagged so nobody reads the duration as a real one.
-        for tool_key, record in (session_state.get("tools") or {}).items():
-            self._close_orphan_tool(tool_key, record, session_state)
-
-        self._span(
+        if self.segment:
+            merged["session.segment"] = self.segment
+        return self._span(
             name=semconv.SPAN_SESSION,
             span_id=self.session_span_id,
             parent_span_id=None,
             span_type=semconv.SpanType.CHAIN,
             start_nanos=session_state.get("started_unix_nano"),
+            end_nanos=end,
             attributes=merged,
             kind=semconv.SpanKind.SERVER,
         )
-        self.flush(final=True)
-        state.discard(self.config, self.session_key)
+
+    def recover_if_idle(self, idle_before_unix):
+        """Emit what an abandoned session left open (action item A4).
+
+        Crashes, killed processes, closed windows and sleeping laptops all end
+        a session without ``SessionEnd``, and until now its session span and
+        any open turn, tool, subagent or model call were never written; state
+        was pruned unsent a week later.
+
+        One locked step takes a snapshot of the state and replaces it with a
+        tombstone, so a hook arriving at the same moment either lands before
+        (and the session is no longer idle) or after (and starts a new
+        segment). Nothing is ever emitted twice. Everything is ended at the
+        last moment the agent was seen doing anything.
+
+        Returns the number of spans emitted.
+        """
+
+        def mutate(current):
+            if (current.get("updated_unix") or 0) >= idle_before_unix:
+                return None
+            if not _has_open_work(current):
+                return None
+            snapshot = dict(current)
+            keep = {
+                key: current.get(key)
+                for key in ("agent", "cwd", "source", "git", "model",
+                            "session_attributes", "turn_count")
+            }
+            adapter = dict(current.get("adapter") or {})
+            adapter.pop("turn_key", None)
+            current.clear()
+            current.update(state._empty())
+            current.update(keep)
+            current["adapter"] = adapter
+            current["session_segment"] = int(snapshot.get("session_segment") or 0) + 1
+            current["recovered_unix"] = int(time.time())
+            return snapshot
+
+        _, snapshot = state.update(
+            self.config, self.session_key, mutate, write_if_none=False
+        )
+        if not snapshot:
+            return 0
+        self._segment = int(snapshot.get("session_segment") or 0)
+        before = len(self._pending)
+        end = snapshot.get("last_activity_unix_nano") or (
+            int(snapshot.get("updated_unix") or time.time()) * 1_000_000_000
+        )
+        inferred = {semconv.END_INFERRED: True}
+
+        if snapshot.get("llm"):
+            self._emit_llm(snapshot["llm"], snapshot, {"llm.orphan": True}, end)
+
+        tools = dict(snapshot.get("tools") or {})
+        subagents = dict(snapshot.get("subagents") or {})
+        for turn_key, record in (snapshot.get("turns") or {}).items():
+            trace, parent = self._turn_scope(snapshot, turn_key)
+            for key in [k for k, t in tools.items() if t.get("turn") == turn_key]:
+                self._emit_unfinished_tool(
+                    key, tools.pop(key), end, trace, parent, outcome="abandoned"
+                )
+            for key in [k for k, a in subagents.items() if a.get("turn") == turn_key]:
+                self._emit_unfinished_subagent(key, subagents.pop(key), end, trace, parent)
+            self._emit_turn(
+                turn_key, record or {}, end, inferred, None,
+                semconv.TerminationReason.ABANDONED,
+            )
+        # Work whose turn was already closed or never known: the session scope.
+        for key, tool in tools.items():
+            trace, parent = self._turn_scope(snapshot, tool.get("turn"))
+            self._emit_unfinished_tool(key, tool, end, trace, parent, outcome="abandoned")
+        for key, subagent in subagents.items():
+            trace, parent = self._turn_scope(snapshot, subagent.get("turn"))
+            self._emit_unfinished_subagent(key, subagent, end, trace, parent)
+
+        if snapshot.get("started_unix_nano") or snapshot.get("turn_count"):
+            self._emit_session(
+                snapshot, end, inferred, "abandoned", semconv.TerminationReason.ABANDONED
+            )
+        return len(self._pending) - before
 
     # --- turns ---------------------------------------------------------------
 
@@ -295,6 +450,7 @@ class Recorder(object):
                     "attributes": dict(attributes or {}),
                 }
             current["current_turn"] = turn_key
+            _touch(current, start)
             # A user prompt is the one reliable session-start signal on agents
             # whose SessionStart hook is unreliable or absent.
             current["started_unix_nano"] = current.get("started_unix_nano") or start
@@ -331,9 +487,171 @@ class Recorder(object):
                 current["current_turn"] = None
             return record
 
-        session_state, record = state.update(self.config, self.session_key, mutate)
-        record = record or {}
+        _, record = state.update(self.config, self.session_key, mutate)
+        return self._emit_turn(turn_key, record or {}, end, attributes, completion, termination)
 
+    def turn_cancel(self, turn_key, attributes=None,
+                    termination=semconv.TerminationReason.USER_CANCELLED):
+        """Close a turn whose closing hook will never come.
+
+        Claude Code fires no ``Stop`` when the user presses Esc, so the turn is
+        only known to be over when the next prompt (or the session end)
+        arrives. The turn, and every tool and subagent still open inside it,
+        is closed at the last moment the agent was seen doing anything rather
+        than now, which may be minutes later. Tools still waiting on approval
+        were refused: answering No and pressing Esc at the prompt both end the
+        turn this way.
+        """
+        fallback = now_nanos()
+
+        def mutate(current):
+            record = (current.get("turns") or {}).pop(turn_key, None)
+            if current.get("current_turn") == turn_key:
+                current["current_turn"] = None
+            tools = current.get("tools") or {}
+            open_tools = {k: v for k, v in tools.items() if v.get("turn") == turn_key}
+            for key in open_tools:
+                tools.pop(key)
+            subagents = current.get("subagents") or {}
+            open_subagents = {
+                k: v for k, v in subagents.items() if v.get("turn") == turn_key
+            }
+            for key in open_subagents:
+                subagents.pop(key)
+            return record, open_tools, open_subagents, current.get("last_activity_unix_nano")
+
+        session_state, (record, open_tools, open_subagents, last_seen) = state.update(
+            self.config, self.session_key, mutate
+        )
+        record = record or {}
+        end = last_seen or fallback
+        if record.get("start") and end < record["start"]:
+            end = record["start"]
+        trace, parent = self._turn_scope(session_state, turn_key)
+
+        for tool_key, tool in open_tools.items():
+            tool_end = min(tool.get("answered") or end, end) if tool.get("requested") else end
+            self._emit_unfinished_tool(
+                tool_key, tool, tool_end, trace, parent,
+                signal="unanswered" if tool.get("requested") else None,
+            )
+
+        for agent_key, subagent in open_subagents.items():
+            self._emit_unfinished_subagent(agent_key, subagent, end, trace, parent)
+
+        merged = dict(attributes or {})
+        merged[semconv.END_INFERRED] = True
+        return self._emit_turn(turn_key, record, end, merged, None, termination)
+
+    def open_tools(self, turn_key=None):
+        """Tools still open, optionally only those started in ``turn_key``."""
+        tools = state.read(self.config, self.session_key).get("tools") or {}
+        return {
+            key: dict(record)
+            for key, record in tools.items()
+            if turn_key is None or record.get("turn") in (turn_key, None)
+        }
+
+    def close_refused_tools(self, refused, signal):
+        """Close tool calls the user refused, which no hook reports.
+
+        ``refused`` maps each tool key to when the refusal happened, or
+        ``None`` to use the first event after the permission prompt, or failing
+        that the hook that found the refusal. A refusal
+        has no ``PostToolUse`` on Claude Code and no ``PreToolUse`` either on
+        Codex, so without this the call stays open until the session ends and
+        is then reported as abandoned rather than denied.
+        """
+        if not refused:
+            return []
+
+        found_at = now_nanos()
+
+        def mutate(current):
+            tools = current.get("tools") or {}
+            return {key: tools.pop(key) for key in list(refused) if key in tools}
+
+        session_state, popped = state.update(self.config, self.session_key, mutate)
+        spans = []
+        for tool_key, tool in popped.items():
+            end = refused.get(tool_key) or tool.get("answered") or found_at
+            trace, parent = self._turn_scope(session_state, tool.get("turn"))
+            spans.append(
+                self._emit_unfinished_tool(
+                    tool_key, tool, end, trace, parent, signal=signal, refused=True
+                )
+            )
+        return spans
+
+    def _emit_unfinished_tool(
+        self, tool_key, tool, end, trace, parent, signal=None, refused=None, outcome=None
+    ):
+        """A tool span closed by a later hook because its own never fired.
+
+        A call that was waiting for approval counts as refused: answering No
+        and stopping the turn at the prompt both end it that way. With
+        ``outcome="abandoned"`` the agent itself went away, so nothing is
+        assumed about what the user decided.
+        """
+        if refused is None:
+            refused = outcome is None and bool(tool.get("requested"))
+        merged = dict(tool.get("attributes") or {})
+        name = tool.get("name") or _name_from_placeholder(tool_key)
+        merged[semconv.TOOL_NAME] = name
+        merged[semconv.GEN_AI_TOOL_NAME] = name
+        merged[semconv.TOOL_USE_ID] = tool_key
+        merged[semconv.GEN_AI_TOOL_CALL_ID] = tool_key
+        merged[semconv.TOOL_OK] = False
+        merged[semconv.LANTERN_TOOL_IS_ERROR] = True
+        merged[semconv.END_INFERRED] = True
+        start = tool.get("start") or tool.get("requested")
+        if refused:
+            merged[semconv.PERMISSION_DECISION] = "denied"
+            merged[semconv.TOOL_FAILURE_TYPE] = "permission_denied"
+            if signal:
+                merged[semconv.PERMISSION_DECISION_SIGNAL] = signal
+            if tool.get("requested") and end > tool["requested"]:
+                merged[semconv.PERMISSION_WAIT_MS] = int((end - tool["requested"]) / 1_000_000)
+            message = "the user did not approve this tool call"
+        elif outcome == "abandoned":
+            merged[semconv.TOOL_FAILURE_TYPE] = "abandoned"
+            message = "the agent stopped before this tool finished"
+        else:
+            merged[semconv.TOOL_FAILURE_TYPE] = "user_cancelled"
+            message = "turn was interrupted while the tool was running"
+        return self._span(
+            name=semconv.SPAN_TOOL,
+            span_id=ids.tool_span_id(self.session_key, tool_key),
+            parent_span_id=parent,
+            trace_id=trace,
+            span_type=semconv.SpanType.TOOL,
+            start_nanos=start,
+            end_nanos=end,
+            attributes=merged,
+            kind=semconv.SpanKind.CLIENT,
+            status_code=semconv.StatusCode.ERROR,
+            status_message=message,
+        )
+
+    def _emit_unfinished_subagent(self, agent_key, subagent, end, trace, parent):
+        merged = dict(subagent.get("attributes") or {})
+        merged[semconv.SUBAGENT_ID] = agent_key
+        merged[semconv.SUBAGENT_TYPE] = subagent.get("type") or "unknown"
+        merged[semconv.SUBAGENT_STATUS] = "cancelled"
+        merged[semconv.END_INFERRED] = True
+        return self._span(
+            name=semconv.SPAN_SUBAGENT,
+            span_id=ids.subagent_span_id(self.session_key, agent_key),
+            parent_span_id=parent,
+            trace_id=trace,
+            span_type=semconv.SpanType.CHAIN,
+            start_nanos=subagent.get("start"),
+            end_nanos=end,
+            attributes=merged,
+            status_code=semconv.StatusCode.ERROR,
+        )
+
+    def _emit_turn(self, turn_key, record, end, attributes, completion, termination):
         merged = dict(record.get("attributes") or {})
         merged.update(attributes or {})
         merged[semconv.TURN_ID] = turn_key
@@ -371,7 +689,13 @@ class Recorder(object):
 
         def mutate(current):
             tools = current.setdefault("tools", {})
-            tools.setdefault(tool_key, {})["requested"] = requested
+            record = tools.setdefault(tool_key, {})
+            record["requested"] = requested
+            record.pop("answered", None)
+            # Codex parks the wait before the tool exists; without the turn a
+            # refusal could not be put back inside it.
+            record.setdefault("turn", current.get("current_turn"))
+            _touch(current, requested)
 
         state.update(self.config, self.session_key, mutate)
 
@@ -390,6 +714,7 @@ class Recorder(object):
             record["name"] = tool_name
             record["attributes"] = stored
             record["turn"] = current.get("current_turn")
+            _touch(current, start)
             if permission_key and permission_key != tool_key:
                 # Codex's PermissionRequest carries no tool_use_id, so the wait
                 # is parked under a name-based key and adopted here, once the
@@ -415,6 +740,7 @@ class Recorder(object):
         end = now_nanos()
 
         def mutate(current):
+            _touch(current, end)
             return (current.get("tools") or {}).pop(tool_key, None)
 
         session_state, record = state.update(self.config, self.session_key, mutate)
@@ -557,7 +883,9 @@ class Recorder(object):
         session_state, record = state.update(self.config, self.session_key, mutate)
         if not record:
             return None
+        return self._emit_llm(record, session_state, attributes)
 
+    def _emit_llm(self, record, session_state, attributes=None, end=None):
         merged = dict(record.get("attributes") or {})
         merged.update(attributes or {})
         model = record.get("model")
@@ -585,12 +913,14 @@ class Recorder(object):
             trace_id=trace,
             span_type=semconv.SpanType.LLM,
             start_nanos=record.get("start"),
-            end_nanos=record.get("end"),
+            end_nanos=record.get("end") or end,
             attributes=merged,
             kind=semconv.SpanKind.CLIENT,
         )
 
-    def record_usage(self, model, usage, call_key, attributes=None, parent_tool_key=None):
+    def record_usage(
+        self, model, usage, call_key, attributes=None, parent_tool_key=None, at_nanos=None
+    ):
         """Emit a complete LLM span from usage discovered after the fact.
 
         This is the Claude Code path: usage is not in any hook payload, it is
@@ -619,7 +949,9 @@ class Recorder(object):
             if parent_tool_key
             else turn_parent
         )
-        end = now_nanos()
+        # ``at_nanos`` keeps a call inside a turn that was closed after the
+        # fact, rather than stamped minutes past that turn's end.
+        end = at_nanos or now_nanos()
         return self._span(
             name=semconv.SPAN_LLM,
             span_id=ids.llm_span_id(self.session_key, call_key),
@@ -645,6 +977,7 @@ class Recorder(object):
                 "attributes": dict(attributes or {}),
                 "turn": current.get("current_turn"),
             }
+            _touch(current, start)
 
         state.update(self.config, self.session_key, mutate)
 
@@ -652,6 +985,7 @@ class Recorder(object):
         end = now_nanos()
 
         def mutate(current):
+            _touch(current, end)
             return (current.get("subagents") or {}).pop(agent_key, None)
 
         session_state, record = state.update(self.config, self.session_key, mutate)
@@ -711,6 +1045,15 @@ class Recorder(object):
             current.setdefault("adapter", {})[key] = value
 
         state.update(self.config, self.session_key, mutate)
+
+    def open_turn(self):
+        """``(turn_key, turns_started)`` for this session as state has it."""
+        session_state = state.read(self.config, self.session_key)
+        return session_state.get("current_turn"), session_state.get("turn_count") or 0
+
+    def last_activity(self):
+        """When the agent was last seen doing anything, in nanoseconds."""
+        return state.read(self.config, self.session_key).get("last_activity_unix_nano")
 
     def recall(self, key, default=None):
         session_state = state.read(self.config, self.session_key)

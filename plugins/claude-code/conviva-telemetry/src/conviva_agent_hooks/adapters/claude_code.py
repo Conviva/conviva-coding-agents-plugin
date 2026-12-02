@@ -18,6 +18,7 @@ Events are matched by name; the ones this file does not implement (``Setup``,
 """
 
 from .. import semconv, transcript
+from ..recorder import now_nanos
 from .base import Adapter, text_of
 
 
@@ -35,10 +36,27 @@ class ClaudeCodeAdapter(Adapter):
 
     def _turn_key(self, payload, recorder):
         """``prompt_id`` when present; otherwise the turn currently open."""
-        prompt_id = payload.get("prompt_id")
-        if isinstance(prompt_id, str) and prompt_id.strip():
-            return prompt_id.strip()
-        return recorder.recall("turn_key") or "turn-1"
+        prompt_id = _prompt_id(payload)
+        if prompt_id:
+            return prompt_id
+        open_key = recorder.recall("turn_key") or recorder.open_turn()[0]
+        if open_key:
+            return open_key
+        # A Stop whose prompt was never seen. A fixed fallback such as
+        # "turn-1" would give every such turn the same trace and span ids.
+        return "turn-unmatched-%x" % now_nanos()
+
+    def _new_turn_key(self, payload, recorder):
+        """Key for the turn a prompt starts, unique even without ``prompt_id``.
+
+        Falling back to the open turn here would fold a new prompt into the
+        interrupted turn before it.
+        """
+        prompt_id = _prompt_id(payload)
+        if prompt_id:
+            return prompt_id
+        _, started = recorder.open_turn()
+        return "turn-%d-%x" % (started + 1, now_nanos())
 
     def _base_attributes(self, payload):
         attributes = {}
@@ -49,17 +67,23 @@ class ClaudeCodeAdapter(Adapter):
             attributes["effort"] = effort["level"]
         return attributes
 
-    def _backfill_usage(self, payload, recorder, turn_key, suffix=""):
+    def _backfill_usage(
+        self, payload, recorder, turn_key, suffix="", skip_newest_prompt=False, at_nanos=None
+    ):
         """Emit an LLM span from the transcript's usage for this turn."""
         path = payload.get("transcript_path")
         if not path:
             return None
         checkpoint = recorder.recall("transcript_uuid")
-        found = transcript.usage_since(path, after_uuid=checkpoint)
+        found = transcript.usage_since(
+            path, after_uuid=checkpoint, skip_newest_prompt=skip_newest_prompt
+        )
         if not found:
             return None
         if found.get("last_uuid"):
             recorder.remember("transcript_uuid", found["last_uuid"])
+        if not found.get("usage"):
+            return found
         attributes = {
             "llm.calls": found.get("calls"),
             "usage.source": "transcript",
@@ -72,8 +96,66 @@ class ClaudeCodeAdapter(Adapter):
             usage=found["usage"],
             call_key=turn_key + suffix,
             attributes=attributes,
+            at_nanos=at_nanos,
         )
         return found
+
+    def _close_interrupted_turn(self, payload, recorder, turn_key, signal):
+        """Close a turn that ended without ``Stop`` (matrix: user interrupts).
+
+        Esc fires no hook on Claude Code. The turn is found still open when the
+        next prompt or the session end arrives, and closed then as
+        ``user_cancelled``. Its tokens are read now and kept on this turn, so
+        they are neither lost nor added to the next one.
+        """
+        skip = False
+        if signal == "next_prompt":
+            prompt = payload.get("prompt")
+            skip = prompt if isinstance(prompt, str) and prompt.strip() else True
+        found = self._backfill_usage(
+            payload,
+            recorder,
+            turn_key,
+            skip_newest_prompt=skip,
+            at_nanos=recorder.last_activity(),
+        )
+        # A No the transcript recorded is closed at the moment it was given;
+        # anything still waiting is left to turn_cancel, which ends it with
+        # the turn.
+        self._close_refused_tools(payload, recorder, turn_key, include_unanswered=False)
+        attributes = self._base_attributes(payload)
+        attributes[semconv.TURN_CANCEL_SIGNAL] = (
+            "transcript_marker" if found and found.get("interrupted") else signal
+        )
+        recorder.turn_cancel(turn_key, attributes=attributes)
+        recorder.remember("turn_key", None)
+
+    def _close_refused_tools(self, payload, recorder, turn_key, include_unanswered=True):
+        """Close this turn's tool calls the user said No to (action item A2).
+
+        Answering No fires no hook on Claude Code; the only record is the tool
+        result in the transcript. When the model carries on after the refusal,
+        the turn reaches ``Stop`` with that tool still open.
+        """
+        open_tools = recorder.open_tools(turn_key)
+        if not open_tools:
+            return
+        results = transcript.tool_results(payload.get("transcript_path"), open_tools)
+        recorder.close_refused_tools(
+            {key: found["at"] for key, found in results.items() if found["rejected"]},
+            signal="transcript",
+        )
+        if include_unanswered:
+            # Still waiting for approval when the turn finished, and nothing
+            # came back: the prompt was dismissed.
+            recorder.close_refused_tools(
+                {
+                    key: None
+                    for key, record in open_tools.items()
+                    if key not in results and record.get("requested")
+                },
+                signal="unanswered",
+            )
 
     # --- session -------------------------------------------------------------
 
@@ -90,6 +172,9 @@ class ClaudeCodeAdapter(Adapter):
             recorder.remember_model(payload["model"])
 
     def on_session_end(self, payload, recorder):
+        open_key = recorder.recall("turn_key") or recorder.open_turn()[0]
+        if open_key:
+            self._close_interrupted_turn(payload, recorder, open_key, "session_end")
         recorder.session_end(
             attributes=self._base_attributes(payload),
             reason=payload.get("reason"),
@@ -103,7 +188,11 @@ class ClaudeCodeAdapter(Adapter):
     # --- turns ---------------------------------------------------------------
 
     def on_user_prompt_submit(self, payload, recorder):
-        turn_key = self._turn_key(payload, recorder)
+        turn_key = self._new_turn_key(payload, recorder)
+        previous = recorder.recall("turn_key") or recorder.open_turn()[0]
+        if previous and previous != turn_key:
+            # The last turn never reached Stop: the user interrupted it.
+            self._close_interrupted_turn(payload, recorder, previous, "next_prompt")
         recorder.remember("turn_key", turn_key)
         # The documented payload for this event is the common fields only, so
         # the prompt text may or may not be there; the transcript has it either
@@ -117,6 +206,7 @@ class ClaudeCodeAdapter(Adapter):
 
     def on_stop(self, payload, recorder):
         turn_key = self._turn_key(payload, recorder)
+        self._close_refused_tools(payload, recorder, turn_key)
         self._backfill_usage(payload, recorder, turn_key)
         recorder.turn_end(
             turn_key,
@@ -178,14 +268,19 @@ class ClaudeCodeAdapter(Adapter):
 
     def on_post_tool_use_failure(self, payload, recorder):
         response = payload.get("tool_response")
+        error = text_of(response) or payload.get("error") or "tool failed"
+        attributes = self._base_attributes(payload)
+        refused = transcript.is_rejection(error if isinstance(error, str) else None)
+        if refused:
+            attributes[semconv.PERMISSION_DECISION] = "denied"
         recorder.tool_end(
             _tool_key(payload),
             tool_name=payload.get("tool_name"),
-            attributes=self._base_attributes(payload),
+            attributes=attributes,
             tool_output=response,
             ok=False,
-            error=text_of(response) or "tool failed",
-            failure_type="error",
+            error=error,
+            failure_type="permission_denied" if refused else "error",
         )
 
     # --- subagents -----------------------------------------------------------
@@ -242,6 +337,13 @@ class ClaudeCodeAdapter(Adapter):
         )
         if payload.get("to_model"):
             recorder.remember_model(payload["to_model"])
+
+
+def _prompt_id(payload):
+    prompt_id = payload.get("prompt_id")
+    if isinstance(prompt_id, str) and prompt_id.strip():
+        return prompt_id.strip()
+    return None
 
 
 def _tool_key(payload):

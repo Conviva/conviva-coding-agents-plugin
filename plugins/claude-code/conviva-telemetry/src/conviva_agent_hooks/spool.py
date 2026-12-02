@@ -74,6 +74,17 @@ def append(config, session_key, spans):
     return len(spans)
 
 
+def write_spans(path, spans):
+    """Replace ``path`` with exactly ``spans``, atomically."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temp = path + ".tmp-%d" % os.getpid()
+    with open(temp, "w", encoding="utf-8") as handle:
+        for span in spans:
+            handle.write(json.dumps(_encode(span), separators=(",", ":")) + "\n")
+    os.chmod(temp, 0o600)
+    os.replace(temp, path)
+
+
 def list_files(config):
     """Every spool file currently awaiting export, oldest first."""
     directory = config.spool_dir
