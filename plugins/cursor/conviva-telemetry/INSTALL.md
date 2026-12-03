@@ -79,8 +79,8 @@ That is the whole thing. It prints what it did and finishes by sending one test
 span, so you know it works before you close the terminal:
 
 ```
-Conviva coding-agent telemetry 1.4.0
-Installed 1.4.0 to ~/.conviva/coding-agents/1.4.0
+Conviva coding-agent telemetry 1.5.0
+Installed 1.5.0 to ~/.conviva/coding-agents/1.5.0
 Installed into ~/.cursor/hooks.json
 
 cursor       project eeQqMxPxoIZWpHl4OpkY2
@@ -119,12 +119,18 @@ nothing needs `sudo`.
    Merged, not replaced: hooks you wrote yourself are left alone, and the file
    is copied to `<name>.conviva-backup` before it is touched.
 
+   The entries are also **kept** there. If a dotfile sync, a reset or anything
+   else takes them out, the next flush from any agent puts them back. Run with
+   no agents named, the installer also gives hooks to an agent you install
+   later; naming agents (`install.sh cursor`) turns that off. See `repairHooks` under [Configuration](#configuration) to report instead.
+
 3. **The agent's own OpenTelemetry trace export** is switched on and pointed
    at the same gateway and project as the hooks. See
    [Native OpenTelemetry traces](#native-opentelemetry-traces).
 
 At runtime the hooks also use `~/.conviva/agent-hooks/` for the span queue,
-some small session state, and a log.
+some small session state, a log, and `health/`: which agents were installed
+into, the result of the last hook check, and when each heartbeat went out.
 
 ## Native OpenTelemetry traces
 
@@ -212,8 +218,15 @@ a blocked tool call is worse than a missing trace.
 PYTHONPATH=~/.conviva/coding-agents/current/src python3 -m conviva_agent_hooks doctor
 ```
 
-`doctor` prints the endpoint, the project for each agent and how much is
-queued locally. It sends nothing, so it is safe to run as often as you like.
+`doctor` prints the endpoint, how much is queued or held locally, and for each
+agent its project, native trace status and whether its hooks are still in its
+config (`hooks  ok`, or `missing` with the events that are gone). It sends
+nothing, so it is safe to run as often as you like.
+
+Each machine also reports itself once a day: a `heartbeat` span per agent with
+the plugin and agent version, hook status, when the agent last ran and anything
+queued, held or lost. It is marked `diagnostic=true`, so it is not counted as
+activity.
 
 To prove spans actually reach the collector, add `--send`: it exports one test
 span per agent and tells you whether it was accepted. Each one shows up in your
@@ -226,7 +239,8 @@ If something is not showing up:
 |---|---|
 | `doctor --send` says OK, dashboard empty | Give it a minute — the flusher batches. |
 | `export REJECTED` | The project id is not entitled for this customer. |
-| Nothing at all, no log file | The agent is not running the hook. Restart the session; confirm the entries are in the config file above. |
+| Nothing at all, no log file | The agent is not running the hook. Restart the session; `doctor` says whether the entries are in the config file above. |
+| `doctor` says `hooks missing` | Something rewrote the config. The next flush from any agent puts them back; run the installer to do it now. |
 | `python3: command not found` in the agent's log | Set `CONVIVA_PYTHON` and re-run the installer. |
 | `CERTIFICATE_VERIFY_FAILED`, but `curl` to the same host works | See below. |
 
@@ -262,8 +276,10 @@ Everything has a working default; you only set these to change something.
 | `CONVIVA_AGENT_HOOKS_DISABLED` | unset | `1` turns the plugin off without uninstalling |
 | `CONVIVA_AGENT_USER_ID` | OS username | Who spans are attributed to; `none` attributes them to nobody |
 | `CONVIVA_TRACE_CONTENT` | `true` | `false` stops capturing prompts, tool arguments and output |
-| `CONVIVA_AGENT_CAPTURE_FILE_EVENTS` | `false` | `true` also spans file *reads* (high volume) |
+| `CONVIVA_AGENT_CAPTURE_FILE_EVENTS` | `false` | `true` also spans file *reads* (high volume). For Cursor use `"captureFileEvents": true` in the config file and re-run the installer, which then adds the read hook |
 | `CONVIVA_AGENT_CAPTURE_GIT` | `true` | `false` stops shelling out to git |
+| `CONVIVA_AGENT_REPAIR_HOOKS` | `true` | `false` reports hooks missing from an agent's config instead of putting them back |
+| `CONVIVA_AGENT_HEARTBEAT` | `true` | `false` stops the daily `heartbeat` span |
 | `CONVIVA_PROJECT_ID` | `eeQqMxPxoIZWpHl4OpkY2` | Overrides the project for every agent |
 | `CONVIVA_PROJECT_ID_<AGENT>` | unset | Overrides one agent, e.g. `CONVIVA_PROJECT_ID_CURSOR` |
 | `CONVIVA_CUSTOMER_KEY` | `b3507c67…8204` | The `<key>.agw.conviva.com` gateway to send to |
@@ -290,7 +306,8 @@ shell profile — so `export …` in `.zshrc` is invisible to it. Put settings i
 Environment variables still win where both are set. The other keys are
 `projectId`, `projectIds` (per agent, e.g. `{"cursor": "…"}`), `customerKey`,
 `endpoint`, `captureGit`, `serviceName`, `stateDir`, `caBundle`,
-`maxAttributeChars`, `modelPrices` and `abandonAfterHours`.
+`maxAttributeChars`, `modelPrices`, `abandonAfterHours`, `repairHooks` and
+`heartbeat`. `true`/`false` may be written as JSON booleans.
 
 `abandonAfterHours` (default 12, or `CONVIVA_AGENT_ABANDON_AFTER_HOURS`) is how
 long a session can go without any hook before it is treated as gone: a crash,
@@ -298,6 +315,22 @@ a killed process, a closed terminal or a sleeping laptop all end a session
 without telling anyone. Whatever it still had open is then sent, marked
 `abandoned`. A session picked up again later simply carries on as a new part
 with its own session span.
+
+`repairHooks` (default `true`, or `CONVIVA_AGENT_REPAIR_HOOKS`) puts back hooks
+that went missing from an agent's config: a dotfile sync or a reset that
+overwrote the file, or an upgrade that deleted the directory they pointed at.
+The next flush, from any agent on the machine, checks every agent `install.sh`
+wrote into. When `install.sh` found the agents itself (no agents named), an
+agent installed later is given hooks too. With `false` they are only reported,
+by `doctor` and the heartbeat. An agent you ran `install.sh --uninstall` for,
+or one getting the hooks from its own plugin or extension, is left alone.
+
+`heartbeat` (default `true`, or `CONVIVA_AGENT_HEARTBEAT`) sends one diagnostic
+`heartbeat` span per agent a day, and at most hourly when a session starts:
+plugin and agent version, whether the hooks are in place, when the agent was
+last seen, spool backlog, quarantine size, spans lost by reason, native export
+status and environment type (`desktop`, `ssh`, `container`, `ci`, ...). It is
+what tells a machine that stopped reporting apart from one nobody uses.
 
 If `doctor` reports **quarantined** spans, the gateway refused them, usually
 because the project id is wrong or not yet entitled. Fix the project id (or
@@ -348,6 +381,9 @@ rm -rf ~/.conviva/coding-agents ~/.conviva/agent-hooks            # remove the f
 
 Uninstall takes out only the entries the installer added, including the native
 OpenTelemetry settings, and leaves the rest of your config exactly as it was.
+To take the hooks out of one agent, run `install.sh --uninstall <agent>`, not a
+hand edit: hooks deleted by hand are put back by the next flush, while an agent
+you uninstalled from is never touched again.
 
 ## Questions
 

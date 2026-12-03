@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.5.0
+
+**Hooks that go missing are put back.** A dotfile sync, a reset or an upgrade
+can take the hooks out of an agent's config, and the machine then goes quiet
+without anyone knowing. Every flush now checks each agent `install.sh` wrote
+into and puts missing or broken hooks back. When `install.sh` found the agents
+itself, an agent installed later gets hooks too. `repairHooks: false` (or
+`CONVIVA_AGENT_REPAIR_HOOKS=0`) reports instead of repairing. Agents you
+uninstalled from, or that get the hooks from their own plugin, are left alone.
+
+**A daily heartbeat per machine and agent.** One diagnostic `heartbeat` span a
+day, and at most hourly at session start, with plugin and agent version, hook
+status, last event time, spool backlog, quarantine size, spans lost by reason,
+native export status and environment type. It tells a machine that stopped
+reporting apart from one nobody uses. `heartbeat: false` turns it off.
+
+**Every call a Claude Code subagent makes is counted.** Only its last response
+was, so multi-step subagents were undercounted, by about half on real
+transcripts. The turn's own usage span is marked
+`usage.includes_subagents=false`.
+
+**`true` and `false` in the config file take effect.** JSON booleans were
+ignored, so `"captureContent": false` did not stop content capture and
+`"captureFileEvents": true` did not start file events. If your config file
+uses them, check that the settings are what you want.
+
+**Cursor's file-read hook is installed when file events are on.** Before, it
+had to be added by hand and every install removed it again.
+
+Spans dropped because the spool was full are now counted, and hook configs are
+written atomically.
+
 ## 1.4.0
 
 **Claude Code's native OTel traces are off by default.** Its spans carry the

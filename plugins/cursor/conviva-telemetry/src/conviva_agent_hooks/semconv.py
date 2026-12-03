@@ -297,6 +297,8 @@ SPAN_LLM = "llm"
 SPAN_SUBAGENT = "subagent"
 #: Emitted only by ``doctor``. Never by a hook.
 SPAN_DOCTOR = "doctor"
+#: One per machine and agent, daily and at session start (F1). Diagnostic.
+SPAN_HEARTBEAT = "heartbeat"
 
 #: Marks a span the plugin invented to test itself, so it can be excluded from
 #: anything that counts real work. ``doctor`` has to send a span that routes

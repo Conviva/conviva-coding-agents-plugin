@@ -298,6 +298,10 @@ class Recorder(object):
         from . import recovery
 
         recovery.sweep(self.config, self.logger)
+        # The flusher this session spawns sends a heartbeat (F1).
+        from . import heartbeat
+
+        heartbeat.request(self.config, self.agent)
         self._segment = None
         state.update(self.config, self.session_key, mutate)
         state.prune(self.config)

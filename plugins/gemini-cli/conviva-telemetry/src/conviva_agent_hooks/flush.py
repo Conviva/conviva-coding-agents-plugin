@@ -15,7 +15,7 @@ import sys
 import time
 
 from . import config as config_module
-from . import exporter, log, quarantine, recovery, resource, semconv, spool
+from . import exporter, heartbeat, hookcheck, log, quarantine, recovery, resource, semconv, spool
 
 #: What :data:`semconv.AGENT` was called before 0.3.0. A spool file written by
 #: an older install can still be sitting on disk when the new one runs, and a
@@ -240,6 +240,16 @@ def run(final=False):
             recovery.sweep(config, logger, file_values=file_values)
         except Exception as exc:
             logger.debug("recovery sweep failed: %s" % (exc,))
+        # Hooks that went missing from an agent's config are put back (E1),
+        # and then the heartbeat (F1) reports the result, sent by this run.
+        try:
+            hookcheck.check(config.state_dir, repair=config.repair_hooks, logger=logger)
+        except Exception as exc:
+            logger.debug("hook check failed: %r" % (exc,))
+        try:
+            heartbeat.maybe_send(config, logger)
+        except Exception as exc:
+            logger.debug("heartbeat failed: %r" % (exc,))
         spool.enforce_cap(config)
 
         # Files a dead flusher left claimed, before new work.

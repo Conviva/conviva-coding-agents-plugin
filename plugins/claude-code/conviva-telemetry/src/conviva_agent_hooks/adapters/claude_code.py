@@ -87,6 +87,8 @@ class ClaudeCodeAdapter(Adapter):
         attributes = {
             "llm.calls": found.get("calls"),
             "usage.source": "transcript",
+            # The main loop's calls only: each subagent's are on its own span.
+            "usage.includes_subagents": False,
         }
         if found.get("truncated"):
             # The scan ran out before reaching this turn's start: a lower bound.
@@ -295,19 +297,64 @@ class ClaudeCodeAdapter(Adapter):
     def on_subagent_stop(self, payload, recorder):
         agent_key = payload.get("agent_id") or payload.get("agent_type") or "subagent"
         attributes = self._base_attributes(payload)
-        # A subagent has its own transcript, so its tokens are recoverable the
-        # same way the main loop's are.
-        path = payload.get("agent_transcript_path") or payload.get("transcript_path")
-        found = transcript.last_assistant_usage(path)
-        if found:
-            recorder.record_usage(
-                model=found.get("model"),
-                usage=found["usage"],
-                call_key="subagent/" + agent_key,
-                attributes={"usage.source": "subagent_transcript"},
-            )
+        self._backfill_subagent_usage(payload, recorder, agent_key)
         recorder.subagent_end(
             agent_key, attributes=attributes, status="completed", ok=True
+        )
+
+    def _backfill_subagent_usage(self, payload, recorder, agent_key):
+        """Emit an LLM span for every call the subagent made (action item B2).
+
+        The subagent's own transcript holds all of its calls; the main loop's
+        ``Stop`` skips them, so this is the only place they are counted.
+        """
+        own = payload.get("agent_transcript_path")
+        agent_id = payload.get("agent_id")
+        if not own and not agent_id:
+            # Only the main transcript, and no way to tell this subagent's
+            # lines from the main loop's, which the turn already counts.
+            return
+        path = own or payload.get("transcript_path")
+        if not path:
+            return
+        progress_key = "subagent_usage/" + agent_key
+        progress = recorder.recall(progress_key) or {}
+        found = transcript.subagent_usage(
+            path,
+            after_uuid=progress.get("uuid"),
+            # Without a transcript of its own, only the main transcript's
+            # sidechain lines for this agent are its calls.
+            agent_id=None if own else agent_id,
+            # Responses already reported by an earlier stop of this agent. The
+            # uuid bound alone fails when lines carry no uuid.
+            skip_keys=progress.get("keys") or (),
+        )
+        if not found:
+            return
+        stops = int(progress.get("stops") or 0)
+        recorder.remember(
+            progress_key,
+            {
+                "uuid": found.get("last_uuid") or progress.get("uuid"),
+                "keys": list(progress.get("keys") or []) + found["keys"],
+                "stops": stops + 1,
+            },
+        )
+        attributes = {
+            "usage.source": "subagent_transcript",
+            "llm.calls": found["calls"],
+        }
+        if found.get("truncated"):
+            attributes["usage.truncated"] = True
+        call_key = "subagent/" + agent_key
+        if stops:
+            # Resumed and stopped again: a span of its own for the new calls.
+            call_key += "/%d" % stops
+        recorder.record_usage(
+            model=found.get("model"),
+            usage=found["usage"],
+            call_key=call_key,
+            attributes=attributes,
         )
 
     # --- everything else -----------------------------------------------------

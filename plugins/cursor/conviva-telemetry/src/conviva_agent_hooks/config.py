@@ -41,6 +41,8 @@ USER_ID_ENV = "CONVIVA_AGENT_USER_ID"
 MAX_ATTR_CHARS_ENV = "CONVIVA_AGENT_MAX_ATTRIBUTE_CHARS"
 ABANDON_AFTER_ENV = "CONVIVA_AGENT_ABANDON_AFTER_HOURS"
 CAPTURE_GIT_ENV = "CONVIVA_AGENT_CAPTURE_GIT"
+REPAIR_HOOKS_ENV = "CONVIVA_AGENT_REPAIR_HOOKS"
+HEARTBEAT_ENV = "CONVIVA_AGENT_HEARTBEAT"
 CAPTURE_FILE_EVENTS_ENV = "CONVIVA_AGENT_CAPTURE_FILE_EVENTS"
 RESOURCE_ATTRS_ENV = "OTEL_RESOURCE_ATTRIBUTES"
 
@@ -141,6 +143,10 @@ def _resolve_user_id(configured):
 
 def _first(*values):
     for value in values:
+        if isinstance(value, bool):
+            # A JSON true/false from the config file. _clean() would drop it
+            # as not-a-string, and "captureContent": false was then ignored.
+            return "true" if value else "false"
         cleaned = _clean(value)
         if cleaned is not None:
             return cleaned
@@ -254,6 +260,8 @@ class Config(object):
         abandon_after_seconds=DEFAULT_ABANDON_AFTER_HOURS * 3600,
         log_level=None,
         ca_bundle=None,
+        repair_hooks=True,
+        heartbeat=True,
     ):
         self.project_id = project_id
         self.endpoint = endpoint
@@ -282,6 +290,11 @@ class Config(object):
         #: million tokens, overriding the built-in table in :mod:`.pricing`.
         self.model_prices = model_prices or {}
         self.abandon_after_seconds = abandon_after_seconds
+        #: Put back hooks that went missing from an agent's config (E1). Off
+        #: means they are only reported, in ``doctor`` and the heartbeat.
+        self.repair_hooks = repair_hooks
+        #: Send a daily health span per agent (F1).
+        self.heartbeat = heartbeat
 
     def with_project_id(self, project_id):
         """A copy routed at a different project.
@@ -488,7 +501,29 @@ def resolve(agent=None, env=None, file_values=None):
             ),
             DEFAULT_ABANDON_AFTER_HOURS,
         ),
+        repair_hooks=_as_bool(
+            _first(env.get(REPAIR_HOOKS_ENV), file_values.get("repairHooks")), True
+        ),
+        heartbeat=_as_bool(
+            _first(env.get(HEARTBEAT_ENV), file_values.get("heartbeat")), True
+        ),
     )
+
+
+def state_dir(env=None, file_values=None):
+    """Where state lives, for commands that run without a full config.
+
+    ``install`` needs it to record which agents it wrote hooks into, and must
+    work on a machine with no project id yet.
+    """
+    env = os.environ if env is None else env
+    if file_values is None:
+        try:
+            file_values = load_config_file()
+        except ConfigError:
+            file_values = {}
+    chosen = _clean(env.get(STATE_DIR_ENV)) or _clean(file_values.get("stateDir"))
+    return os.path.expanduser(chosen or DEFAULT_STATE_DIR)
 
 
 def _number_text(value):

@@ -122,6 +122,10 @@ def _run(argv, stdin):
         recorder.flush()
     except Exception as exc:
         logger.warn("could not spool spans for %s: %r" % (event, exc))
+    # When this agent last did anything, for the heartbeat (F1).
+    from . import heartbeat
+
+    heartbeat.note_event(config, adapter.name, recorder.agent_version)
     return EXIT_OK
 
 
@@ -192,6 +196,7 @@ def _doctor(argv=()):
             sys.stderr.write(
                 "%-12s native otel %s\n" % ("", native_otel.status(name, config))
             )
+            sys.stderr.write("%-12s hooks       %s\n" % ("", _hooks_line(name, base)))
         sys.stderr.write(
             "\nconfig OK — no test span sent. Run with %s to prove export end to end\n"
             "(it adds a conviva-doctor-<agent> entry to your project).\n" % DOCTOR_SEND_FLAG
@@ -206,6 +211,31 @@ def _doctor(argv=()):
         return 1
     sys.stderr.write("\nexport OK — %d test span(s) accepted\n" % len(wanted))
     return 0
+
+
+def _hooks_line(agent, config):
+    """Whether the agent's config still has our hooks (E1)."""
+    import os
+
+    from . import hookcheck, install
+
+    entry = hookcheck.read_registry(config.state_dir)["agents"].get(agent)
+    if not entry:
+        return "not installed by install.sh (plugin installs are checked by the agent)"
+    if not os.path.isdir(install.plugin_dir(agent)):
+        return "cannot check from this engine (it does not ship the %s plugin)" % agent
+    try:
+        status, missing = hookcheck.inspect(agent, entry["target"])
+    except Exception as exc:
+        return "cannot check: %r" % (exc,)
+    line = "%s in %s" % (status, entry["target"])
+    if missing:
+        line += " (missing: %s)" % ", ".join(missing)
+    if status != hookcheck.OK:
+        line += "; the next flush %s" % (
+            "puts them back" if config.repair_hooks else "only reports them (repair is off)"
+        )
+    return line
 
 
 def _quarantine_line(config):
@@ -228,6 +258,8 @@ def _quarantine_line(config):
         )
     if held["dropped_spans"]:
         parts.append("%d span(s) LOST because the quarantine was full" % held["dropped_spans"])
+    if held.get("spool_dropped_spans"):
+        parts.append("%d span(s) LOST because the spool was full" % held["spool_dropped_spans"])
     if held["partially_rejected_spans"]:
         parts.append(
             "%d span(s) accepted then discarded by the gateway (partial success)"

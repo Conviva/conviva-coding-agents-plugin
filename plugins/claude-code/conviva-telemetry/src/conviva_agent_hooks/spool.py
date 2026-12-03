@@ -240,11 +240,26 @@ def enforce_cap(config, max_bytes=MAX_SPOOL_BYTES):
     paths = list_files(config)
     total = sum(_size(path) for path in paths)
     dropped = 0
+    lost = 0
     for path in paths:
         if total <= max_bytes:
             break
         size = _size(path)
+        lost += _line_count(path)
         discard(path)
         total -= size
         dropped += 1
+    if lost:
+        # Counted where the heartbeat (F1) reads every other loss from.
+        from . import quarantine
+
+        quarantine.count(config, "spool_dropped_spans", lost)
     return dropped
+
+
+def _line_count(path):
+    try:
+        with open(path, "rb") as handle:
+            return sum(1 for line in handle if line.strip())
+    except OSError:
+        return 0

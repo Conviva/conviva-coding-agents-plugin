@@ -49,7 +49,28 @@ def plugin_dir(agent):
     return os.path.join(src, agent)
 
 
-def load_manifest(agent):
+#: Cursor's file-read hook fires on every read, so it is only installed when
+#: file events are captured (``captureFileEvents``). Without this, turning
+#: them on meant adding the hook by hand, and every install or repair took it
+#: out again.
+FILE_READ_HOOKS = {"cursor": "beforeReadFile"}
+
+
+def _file_events_on(env=None):
+    from . import config as config_module
+
+    env = os.environ if env is None else env
+    try:
+        file_values = config_module.load_config_file()
+    except config_module.ConfigError:
+        file_values = {}
+    value = config_module._first(
+        env.get(config_module.CAPTURE_FILE_EVENTS_ENV), file_values.get("captureFileEvents")
+    )
+    return config_module._as_bool(value, False)
+
+
+def load_manifest(agent, file_events=None):
     filename, _ = TARGETS[agent]
     directory = plugin_dir(agent)
     path = os.path.join(directory, filename)
@@ -57,7 +78,16 @@ def load_manifest(agent):
         raw = handle.read()
     resolved = raw.replace(PLACEHOLDER, directory)
     resolved = resolved.replace(PLUGIN_ROOT_PLACEHOLDER, directory)
-    return json.loads(resolved)
+    manifest = json.loads(resolved)
+    event = FILE_READ_HOOKS.get(agent)
+    if event and (file_events if file_events is not None else _file_events_on()):
+        manifest.setdefault("hooks", {})[event] = [
+            {
+                "command": "%s/scripts/%s %s %s" % (directory, MARKER, agent, event),
+                "timeout": 5,
+            }
+        ]
+    return manifest
 
 
 def _read_existing(path):
@@ -109,7 +139,12 @@ def merge(existing, manifest, remove_only=False):
     return merged
 
 
-def install(agent, target=None, remove=False, dry_run=False):
+def install(agent, target=None, remove=False, dry_run=False, state_dir=None, watch_new=None):
+    """Merge ``agent``'s hooks into its config (or take them out).
+
+    With ``state_dir``, the agent is also recorded as installed (or removed),
+    which is what lets each flush notice the hooks going missing later (E1).
+    """
     if agent not in TARGETS:
         raise SystemExit(
             "unknown agent %r; expected one of %s" % (agent, ", ".join(sorted(TARGETS)))
@@ -124,12 +159,25 @@ def install(agent, target=None, remove=False, dry_run=False):
         sys.stdout.write(rendered)
         return path
 
+    # Write through a symlink (a dotfiles manager's, say) rather than replace
+    # it: os.replace below swaps whatever is at the path it is given.
+    path = os.path.realpath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     if os.path.exists(path):
         # These are files people hand-edit. Keep one copy before touching them.
         shutil.copyfile(path, path + ".conviva-backup")
-    with open(path, "w", encoding="utf-8") as handle:
+    # Atomically: the agent itself may read this file at any moment, and a
+    # repair (E1) runs while the agent is live.
+    temp = path + ".conviva-tmp-%d" % os.getpid()
+    with open(temp, "w", encoding="utf-8") as handle:
         handle.write(rendered)
+    if os.path.exists(path):
+        shutil.copymode(path, temp)
+    os.replace(temp, path)
+    if state_dir:
+        from . import hookcheck
+
+        hookcheck.record_install(state_dir, agent, path, removed=remove, watch_new=watch_new)
     return path
 
 
@@ -148,11 +196,20 @@ def main(argv=None):
             target = argv[index + 1]
         except IndexError:
             raise SystemExit("--target needs a path")
+    from . import config as config_module
+
+    watch_new = None
+    if "--watch-new" in argv:
+        watch_new = True
+    elif "--no-watch-new" in argv or "--stop-watching" in argv:
+        watch_new = False
     path = install(
         agent,
         target=target,
         remove="--uninstall" in argv,
         dry_run="--dry-run" in argv,
+        state_dir=config_module.state_dir(),
+        watch_new=watch_new,
     )
     if "--dry-run" not in argv:
         verb = "Removed from" if "--uninstall" in argv else "Installed into"

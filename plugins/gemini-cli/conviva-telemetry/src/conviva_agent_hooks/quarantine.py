@@ -237,4 +237,5 @@ def summary(config):
     ledger = read_ledger(config)
     held["dropped_spans"] = int(ledger.get("dropped_spans") or 0)
     held["partially_rejected_spans"] = int(ledger.get("partially_rejected_spans") or 0)
+    held["spool_dropped_spans"] = int(ledger.get("spool_dropped_spans") or 0)
     return held

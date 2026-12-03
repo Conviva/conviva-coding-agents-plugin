@@ -327,6 +327,88 @@ def usage_since(
     }
 
 
+def subagent_usage(
+    path, after_uuid=None, agent_id=None, skip_keys=(), max_bytes=_MAX_USAGE_TAIL_BYTES
+):
+    """Sum usage over every API call a subagent made (action item B2).
+
+    A subagent is a loop of its own: one call per tool-use cycle, each written
+    to its transcript like the main loop's. Reading only the last response
+    undercounted every subagent that made more than one call. Each response
+    is counted once, by the same rule as :func:`usage_since`.
+
+    ``path`` is the subagent's own transcript (``agent_transcript_path``),
+    where every line belongs to it. When only the main transcript is
+    available, pass ``agent_id``: older Claude Code versions wrote subagent
+    lines inline there, marked ``isSidechain`` and carrying ``agentId``, and
+    only those lines are counted.
+
+    ``after_uuid`` is where the previous ``SubagentStop`` for this agent ended,
+    so an agent that is resumed and stops again reports only what it added.
+    ``skip_keys`` are response keys an earlier stop already reported; they are
+    skipped wherever they appear, for transcripts whose lines carry no uuid.
+
+    Returns ``{"model", "usage", "last_uuid", "calls", "keys", "truncated"}``
+    or ``None`` when the range holds no new billed response.
+    """
+    if not path or not os.path.isfile(path):
+        return None
+    skip = set(skip_keys or ())
+    marker = after_uuid.encode("utf-8") if after_uuid else None
+    wanted_agent = agent_id.encode("utf-8") if agent_id else None
+    responses = {}
+    model = None
+    last_uuid = None
+    bounded = False
+    for line in tail_lines(path, max_bytes=max_bytes):
+        if marker is not None and marker in line:
+            entry = _as_json(line)
+            if entry is not None and entry.get("uuid") == after_uuid:
+                bounded = True
+                break
+        if b'"usage"' not in line:
+            continue
+        if wanted_agent is not None and wanted_agent not in line:
+            continue
+        entry = _as_json(line)
+        if entry is None or entry.get("type") not in (None, "assistant"):
+            continue
+        if agent_id is not None and not (
+            entry.get("isSidechain") and entry.get("agentId") == agent_id
+        ):
+            continue
+        usage = _find_usage(entry)
+        normalized = _normalize_usage(usage) if usage else None
+        if not normalized:
+            continue
+        key = _message_key(entry)
+        if key in skip:
+            continue
+        if last_uuid is None and entry.get("uuid"):
+            last_uuid = entry["uuid"]
+        previous = responses.get(key)
+        if previous is None:
+            responses[key] = normalized
+        else:
+            for name in _TOKEN_KEYS:
+                previous[name] = max(previous[name], normalized[name])
+        if model is None:
+            message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+            model = message.get("model") or entry.get("model")
+    if not responses:
+        return None
+    totals = {name: sum(r[name] for r in responses.values()) for name in _TOKEN_KEYS}
+    totals["total_tokens"] = sum(totals.values())
+    return {
+        "model": model,
+        "usage": totals,
+        "last_uuid": last_uuid,
+        "calls": len(responses),
+        "keys": sorted(responses),
+        "truncated": not bounded and os.path.getsize(path) > max_bytes,
+    }
+
+
 #: Tool results Claude Code writes when the user answers No to a permission
 #: prompt. The first is the model-facing text; the second is ``toolUseResult``.
 _REJECTION_MARKERS = (
