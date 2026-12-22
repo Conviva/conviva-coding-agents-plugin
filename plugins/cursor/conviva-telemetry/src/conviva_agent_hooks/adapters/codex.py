@@ -19,13 +19,18 @@ read the turn's usage back out of it — see :mod:`..codex_rollout`. Subagent
 threads the turn spawned (the approval guardian, mostly) keep their own
 rollout files; their usage is read from those and reported on the same turn.
 
+The same log has what ``PostToolUse`` leaves out: the output of commands that
+were still running when Codex first answered, stderr, the exit code and how
+long each call took (action items 18 and 28).
+
 There is no ``PostToolUseFailure`` either — a failed tool arrives as an
 ordinary ``PostToolUse`` whose ``tool_response`` happens to describe an error,
 which :func:`_response_error` picks apart.
 """
 
-from .. import codex_rollout, semconv
-from .base import Adapter, text_of
+from .. import codex_rollout, semconv, transcript
+from ..recorder import now_nanos
+from .base import Adapter, input_digest, text_of
 
 
 class CodexAdapter(Adapter):
@@ -50,13 +55,19 @@ class CodexAdapter(Adapter):
             attributes[semconv.PERMISSION_MODE] = payload["permission_mode"]
         if payload.get("model"):
             attributes[semconv.LLM_MODEL] = payload["model"]
+        if isinstance(payload.get("agent_id"), str) and payload["agent_id"]:
+            # On subagent events. Not documented on tool events, but used there
+            # if Codex sends it.
+            attributes[semconv.SUBAGENT_ID] = payload["agent_id"]
+            attributes[semconv.SUBAGENT_TYPE] = payload.get("agent_type")
+            attributes[semconv.AGENT_DEPTH] = 1
         return attributes
 
     def _turn_key(self, payload, recorder):
         turn_id = payload.get("turn_id")
         if isinstance(turn_id, str) and turn_id.strip():
             return turn_id.strip()
-        return recorder.recall("turn_key") or "turn-1"
+        return self.open_turn_key(recorder)
 
     def _backfill_usage(self, payload, recorder, turn_key):
         """Emit LLM spans from the rollout files' usage for this turn."""
@@ -86,6 +97,10 @@ class CodexAdapter(Adapter):
         usage = codex_rollout.subtract(found["usage"], reported.get("usage"))
         if not usage:
             return None
+        if recorder.config.llm_request_spans:
+            # A repeated Stop sends earlier requests again, with the same id
+            # and start, which the backend keeps once.
+            recorder.llm_requests(codex_rollout.turn_requests(path, turn_key))
         count = int(reported.get("count") or 0)
         recorder.remember(
             "usage_reported",
@@ -169,8 +184,11 @@ class CodexAdapter(Adapter):
     # --- session -------------------------------------------------------------
 
     def on_session_start(self, payload, recorder):
+        attributes = self._base_attributes(payload)
+        if payload.get("source") == "resume":
+            attributes[semconv.SESSION_RESUMED] = True
         recorder.session_start(
-            attributes=self._base_attributes(payload),
+            attributes=attributes,
             cwd=payload.get("cwd"),
             source=payload.get("source"),
         )
@@ -178,6 +196,12 @@ class CodexAdapter(Adapter):
             recorder.remember_model(payload["model"])
 
     def on_session_end(self, payload, recorder):
+        self._settle_results(payload, recorder, final=True)
+        turn_key = recorder.open_turn()[0]
+        if turn_key:
+            # Neither Stop nor Interrupt came; session_end closes the turn.
+            self._close_refused_tools(recorder, turn_key)
+            self._backfill_usage(payload, recorder, turn_key)
         recorder.session_end(
             attributes=self._base_attributes(payload),
             reason=payload.get("reason"),
@@ -187,8 +211,13 @@ class CodexAdapter(Adapter):
     # --- turns ---------------------------------------------------------------
 
     def on_user_prompt_submit(self, payload, recorder):
+        self._settle_results(payload, recorder, final=True)
         previous = recorder.recall("turn_key")
-        turn_key = self._turn_key(payload, recorder)
+        if isinstance(payload.get("turn_id"), str) and payload["turn_id"].strip():
+            turn_key = payload["turn_id"].strip()
+        else:
+            turn_key = self.new_turn_key(recorder)
+        self._link_session(payload, recorder)
         if previous and previous != turn_key:
             self._close_refused_tools(recorder, previous)
         recorder.remember("turn_key", turn_key)
@@ -198,7 +227,28 @@ class CodexAdapter(Adapter):
             prompt=payload.get("prompt"),
         )
 
+    @staticmethod
+    def _link_session(payload, recorder):
+        """The thread this session was forked from or runs under (item 15).
+
+        Only the rollout's first line says, and it need not exist yet when
+        ``SessionStart`` fires, so it is looked up at the first prompt.
+        """
+        if recorder.recall("link_checked"):
+            return
+        meta = codex_rollout.read_meta(
+            codex_rollout.find_rollout(payload.get("session_id"), payload.get("transcript_path"))
+            or ""
+        )
+        if meta is None:
+            return
+        recorder.remember("link_checked", True)
+        parent = meta.get("forked_from_id") or meta.get("parent_thread_id")
+        if isinstance(parent, str) and parent and parent != payload.get("session_id"):
+            recorder.link_session(parent)
+
     def on_stop(self, payload, recorder):
+        self._settle_results(payload, recorder, final=True)
         turn_key = self._turn_key(payload, recorder)
         self._close_refused_tools(recorder, turn_key)
         self._backfill_usage(payload, recorder, turn_key)
@@ -211,6 +261,7 @@ class CodexAdapter(Adapter):
         recorder.remember("turn_key", None)
 
     def on_interrupt(self, payload, recorder):
+        self._settle_results(payload, recorder, final=True)
         turn_key = self._turn_key(payload, recorder)
         self._close_refused_tools(recorder, turn_key)
         # Responses that completed before the interrupt were still billed.
@@ -225,30 +276,114 @@ class CodexAdapter(Adapter):
     # --- tools ---------------------------------------------------------------
 
     def on_permission_request(self, payload, recorder):
-        recorder.permission_requested(_permission_key(payload))
+        match_key = _match_key(payload)
+        # Already started, if PreToolUse ran first; otherwise parked for it.
+        started = recorder.waiting_tool(
+            payload.get("tool_name") or "unknown", match_key, exact_only=True
+        )
+        if started:
+            recorder.permission_requested(started)
+        else:
+            recorder.permission_requested(
+                _permission_key(payload), match_key=match_key, repeatable=True
+            )
 
     def on_pre_tool_use(self, payload, recorder):
+        self._settle_results(payload, recorder)
         attributes = self._base_attributes(payload)
         attributes.update(_tool_detail(payload))
         recorder.tool_start(
-            _tool_key(payload),
+            _tool_key(payload, recorder),
             payload.get("tool_name") or "unknown",
             attributes=attributes,
             tool_input=payload.get("tool_input"),
             permission_key=_permission_key(payload),
+            match_key=_match_key(payload),
+            repeatable=not payload.get("tool_use_id"),
         )
 
     def on_post_tool_use(self, payload, recorder):
+        self._settle_results(payload, recorder)
+        tool_use_id = payload.get("tool_use_id")
+        turn_id = payload.get("turn_id")
+        tool_input = payload.get("tool_input")
+        finished = {
+            "id": tool_use_id,
+            "key": _tool_key(payload, recorder),
+            "name": payload.get("tool_name"),
+            "turn": turn_id,
+            "command": codex_rollout.command_key(
+                tool_input.get("command") if isinstance(tool_input, dict) else None
+            ),
+            "start": (recorder.open_tools().get(tool_use_id) or {}).get("start"),
+            "end": now_nanos(),
+            "attributes": self._base_attributes(payload),
+        }
         response = payload.get("tool_response")
+        recorded = self._recorded_result(payload, finished)
+        if recorded is None and _is_empty(response) and tool_use_id and turn_id:
+            # The log may be a moment behind. The call stays open and the next
+            # hook closes it, at the time it really ended.
+            recorder.revise("late_results", lambda late: ((late or []) + [finished], None))
+            return
+        self._finish_tool(recorder, finished, response, recorded)
+
+    @staticmethod
+    def _recorded_result(payload, finished):
+        path = codex_rollout.find_rollout(
+            session_id=payload.get("session_id"),
+            transcript_path=payload.get("transcript_path"),
+        )
+        return codex_rollout.tool_result(
+            path, finished["turn"], finished["id"], finished["command"], finished["start"]
+        )
+
+    def _settle_results(self, payload, recorder, final=False):
+        """Close calls that were waiting for their result to be logged (item 28).
+
+        ``final`` closes them regardless: the turn is over, so a result that is
+        still not there is not coming.
+        """
+        if not recorder.recall("late_results"):
+            return
+        # Taken in one step, so two hooks at once cannot both close a call.
+        waiting = recorder.revise("late_results", lambda late: ([], late or []))
+        unsettled = []
+        for finished in waiting:
+            recorded = self._recorded_result(payload, finished)
+            if recorded is None and not final:
+                unsettled.append(finished)
+            else:
+                self._finish_tool(recorder, finished, None, recorded)
+        if unsettled:
+            recorder.revise("late_results", lambda late: ((late or []) + unsettled, None))
+
+    @staticmethod
+    def _finish_tool(recorder, finished, response, recorded):
+        attributes = dict(finished["attributes"])
         error = _response_error(response)
+        reported_ms = None
+        if recorded:
+            reported_ms = recorded["duration_ms"]
+            attributes[semconv.TOOL_EXIT_CODE] = recorded["exit_code"]
+            if recorded["stderr"]:
+                recorder.text_attribute(attributes, semconv.TOOL_STDERR, recorded["stderr"])
+            if recorded["exit_code"] and not error:
+                error = "exited with status %d" % recorded["exit_code"]
+            if _is_empty(response) and recorded["output"] is not None:
+                response = recorded["output"]
+                attributes[semconv.TOOL_RESULT_SOURCE] = "rollout"
         recorder.tool_end(
-            _tool_key(payload),
-            tool_name=payload.get("tool_name"),
-            attributes=self._base_attributes(payload),
+            finished["key"],
+            tool_name=finished["name"],
+            attributes=attributes,
             tool_output=response,
             ok=error is None,
             error=error,
             failure_type="error" if error else None,
+            repeatable=not finished["id"],
+            reported_ms=reported_ms,
+            at_nanos=finished["end"],
         )
 
     # --- subagents -----------------------------------------------------------
@@ -262,14 +397,17 @@ class CodexAdapter(Adapter):
 
     def on_subagent_stop(self, payload, recorder):
         attributes = self._base_attributes(payload)
-        if payload.get("last_assistant_message") is not None:
-            recorder.text_attribute(
-                attributes, semconv.GEN_AI_COMPLETION, payload["last_assistant_message"]
-            )
+        own = payload.get("agent_transcript_path")
+        task = codex_rollout.subagent_task(own) if recorder.config.capture_content else None
+        if task:
+            recorder.text_attribute(attributes, semconv.GEN_AI_PROMPT, task)
         recorder.subagent_end(
             payload.get("agent_id") or "subagent",
             attributes=attributes,
             status="completed",
+            subagent_type=payload.get("agent_type"),
+            ended_nanos=transcript.last_entry_nanos(own),
+            output=payload.get("last_assistant_message"),
         )
 
     # --- everything else -----------------------------------------------------
@@ -295,8 +433,22 @@ class CodexAdapter(Adapter):
         )
 
 
-def _tool_key(payload):
-    return payload.get("tool_use_id") or (payload.get("tool_name") or "tool")
+def _is_empty(response):
+    """Whether a ``tool_response`` says nothing about what the tool printed."""
+    if isinstance(response, dict):
+        return not any(isinstance(v, (str, list, dict)) and v for v in response.values())
+    return not response or (isinstance(response, str) and not response.strip())
+
+
+def _tool_key(payload, recorder):
+    """``tool_use_id``; without it, the tool and its turn (item 4)."""
+    return payload.get("tool_use_id") or "%s@%s" % (
+        payload.get("tool_name") or "tool", payload.get("turn_id") or recorder.open_turn()[0]
+    )
+
+
+def _match_key(payload):
+    return input_digest(payload.get("tool_name"), payload.get("tool_input"))
 
 
 _PERMISSION_PREFIX = "permission/"

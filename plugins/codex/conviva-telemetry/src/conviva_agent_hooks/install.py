@@ -149,6 +149,15 @@ def install(agent, target=None, remove=False, dry_run=False, state_dir=None, wat
         raise SystemExit(
             "unknown agent %r; expected one of %s" % (agent, ", ".join(sorted(TARGETS)))
         )
+    if state_dir and not dry_run:
+        from . import hookcheck
+
+        with hookcheck.registry_lock(state_dir):
+            return _install(agent, target, remove, dry_run, state_dir, watch_new)
+    return _install(agent, target, remove, dry_run, state_dir, watch_new)
+
+
+def _install(agent, target, remove, dry_run, state_dir, watch_new):
     path = os.path.expanduser(target or TARGETS[agent][1])
     manifest = load_manifest(agent)
     existing = _read_existing(path)
@@ -214,6 +223,14 @@ def main(argv=None):
     if "--dry-run" not in argv:
         verb = "Removed from" if "--uninstall" in argv else "Installed into"
         sys.stderr.write("%s %s\n" % (verb, path))
+        if verb == "Installed into":
+            from . import hookcheck
+
+            twice = hookcheck.double_install(config_module.state_dir(), agent)
+            if twice:
+                sys.stderr.write(
+                    "WARNING: %s\n" % hookcheck.double_install_advice(agent, twice)
+                )
     return 0
 
 

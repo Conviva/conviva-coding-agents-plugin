@@ -14,11 +14,13 @@ is ever written there.
 
 import json
 import sys
+import time
 
 from . import adapters
 from . import config as config_module
-from . import log, versions
-from .recorder import Recorder
+from . import host, journal, limits, log, stats, versions
+from .recorder import Recorder, at_time
+from .resource import VERSION
 
 USAGE = "usage: conviva-agent-hook <%s> [event-name]" % "|".join(adapters.names())
 
@@ -38,6 +40,8 @@ def _read_payload(stream):
 
 def _run(argv, stdin):
     logger = log.bootstrap
+    started = time.monotonic()
+    handled = False
 
     if not argv:
         logger.error(USAGE)
@@ -55,6 +59,10 @@ def _run(argv, stdin):
         return native_main(argv[1:])
     if argv[0] == "doctor":
         return _doctor(argv[1:])
+    if argv[0] == "update":
+        from .update import main as update_main
+
+        return update_main(argv[1:])
     if argv[0] == "flush":
         # Drains whatever is spooled, in the foreground, reporting the count.
         # Without this the only way to push stranded spans is to trigger a
@@ -90,43 +98,153 @@ def _run(argv, stdin):
         return EXIT_OK
 
     logger = log.Logger.for_config(config)
-    session_key = adapter.session_key(payload)
-    recorder = Recorder(
-        config=config,
-        agent=adapter.name,
-        session_key=session_key,
-        logger=logger,
-    )
-    # Best effort: a version that cannot be found leaves the attribute absent.
-    recorder.agent_version, recorder.agent_version_source = versions.resolve(
-        adapter, payload, recorder
-    )
-
+    kept = journal.begin(config, adapter.name, event, payload)
+    recorder = _recorder(config, adapter, payload, logger)
+    outcome = unhandled = None
     try:
-        handled = adapter.handle(event, payload, recorder)
+        with limits.time_limit(limits.seconds_for(adapter.name, event)):
+            handled = _handle(adapter, event, payload, recorder)
+        if not handled:
+            logger.debug("%s: no handler for %s" % (adapter.name, event))
+            unhandled = event
+    except limits.HookTimeout:
+        logger.warn("%s/%s ran out of time" % (adapter.name, event))
+        outcome = "timeouts"
     except Exception as exc:
         logger.warn("%s/%s failed: %r" % (adapter.name, event, exc))
-        # Whatever the adapter managed to produce before failing is still
-        # worth keeping; a half-built trace beats no trace.
-        try:
-            recorder.flush()
-        except Exception:
-            pass
-        return EXIT_OK
+        outcome = "failures"
 
-    if not handled:
-        logger.debug("%s: no handler for %s" % (adapter.name, event))
-        return EXIT_OK
+    dealt_with = outcome is None or _has_result(event, payload, recorder)
+    if not dealt_with:
+        journal.failed(kept, VERSION, "timeout" if outcome == "timeouts" else "error")
+    left = limits.cleanup_seconds_for(adapter.name, event, time.monotonic() - started)
+    if not _save(recorder, kept if dealt_with else None, not dealt_with, left, event, logger):
+        outcome = outcome or "failures"
+        if dealt_with:
+            journal.failed(kept, VERSION, "spool")
+    if outcome == "timeouts" and kept:
+        recorder.wake_flusher()
 
     try:
-        recorder.flush()
-    except Exception as exc:
-        logger.warn("could not spool spans for %s: %r" % (event, exc))
-    # When this agent last did anything, for the heartbeat (F1).
-    from . import heartbeat
+        with limits.time_limit(limits.LAST_TRY_SECONDS):
+            stats.note_hook(
+                config, adapter.name, (time.monotonic() - started) * 1000, outcome, unhandled
+            )
+            if handled:
+                # When this agent last did anything, for the heartbeat (F1).
+                from . import heartbeat
 
-    heartbeat.note_event(config, adapter.name, recorder.agent_version)
+                heartbeat.note_event(config, adapter.name, recorder.agent_version)
+    except limits.HookTimeout:
+        pass
     return EXIT_OK
+
+
+def _save(recorder, kept, failed, seconds, event, logger):
+    """Spool what the hook produced. Returns whether it is safely on disk.
+
+    Whatever an adapter produced before failing is still worth keeping; a
+    half-built trace beats no trace. ``kept`` is the journal entry this
+    settles. It goes only once the spans are on disk, so that a failure here
+    does not lose the event, but before they are sent, so that a hook killed
+    while sending does not have it played back as well.
+    """
+    on_disk = []
+
+    def spooled():
+        on_disk.append(True)
+        journal.done(kept)
+
+    try:
+        with limits.time_limit(seconds):
+            if failed:
+                try:
+                    recorder.count_failure()
+                except Exception:
+                    pass
+            recorder.flush(on_spooled=spooled)
+    except limits.HookTimeout:
+        # Waiting for the session's state, most likely; the spool does not.
+        try:
+            with limits.time_limit(limits.LAST_TRY_SECONDS):
+                recorder.flush(on_spooled=spooled, counted=False)
+        except (Exception, limits.HookTimeout) as exc:
+            if not on_disk:
+                logger.warn("could not spool spans for %s in time: %r" % (event, exc))
+                return False
+    except Exception as exc:
+        if not on_disk:
+            logger.warn("could not spool spans for %s: %r" % (event, exc))
+            return False
+    if not on_disk:
+        journal.done(kept)  # there was nothing to spool
+    return True
+
+
+def _recorder(config, adapter, payload, logger, spawn_flusher=True):
+    return Recorder(
+        config=config, agent=adapter.name, session_key=adapter.session_key(payload),
+        logger=logger, spawn_flusher=spawn_flusher,
+    )
+
+
+def _handle(adapter, event, payload, recorder):
+    recorder.host, recorder.host_source = host.detect(adapter, payload, recorder)
+    # Best effort: a version that cannot be found leaves the attribute absent.
+    if recorder.host and recorder.host != adapter.name:
+        # These hooks run inside another application. The version this adapter
+        # would look up is of a program that had no part in it (item 36).
+        version = payload.get("cursor_version") if recorder.host == host.CURSOR else None
+        recorder.agent_version = str(version) if version else None
+        recorder.agent_version_source = "payload" if version else None
+    else:
+        recorder.agent_version, recorder.agent_version_source = versions.resolve(
+            adapter, payload, recorder
+        )
+    if adapter.has_handler(event):
+        recorder.count_event()
+    return adapter.handle(event, payload, recorder)
+
+
+def _has_result(event, payload, recorder):
+    """Whether a hook that failed had already produced what its event is for.
+
+    If so, playing the event back would send that a second time. Only the span
+    this very event ends counts: a prompt also closes the turn interrupted
+    before it, and a tool's hook the calls that were waiting for their result.
+    """
+    from . import semconv
+    from .adapters.base import _snake
+
+    name = _snake(event)
+    if name in ("stop", "stop_failure", "interrupt", "after_agent"):
+        return recorder.has_pending(semconv.SPAN_TURN)
+    if name == "session_end":
+        return recorder.has_pending(semconv.SPAN_SESSION)
+    if name == "subagent_stop":
+        return recorder.has_pending(semconv.SPAN_SUBAGENT)
+    return name.startswith(("post_", "after_", "permission_denied")) and recorder.has_pending(
+        semconv.SPAN_TOOL, payload.get("tool_use_id")
+    )
+
+
+def replay_event(entry, logger, file_values=None):
+    """Play one journaled event back (called by the flusher).
+
+    Raises if it still cannot be dealt with, which keeps it in the journal.
+    """
+    adapter = adapters.get(entry.get("agent"))
+    if adapter is None or not adapter.has_handler(entry.get("event")):
+        return
+    payload = entry["payload"]
+    config = config_module.resolve(agent=adapter.name, file_values=file_values)
+    recorder = _recorder(config, adapter, payload, logger, spawn_flusher=False)
+    recorder.late = (recorder.last_activity() or 0) > entry["at"]
+    with at_time(entry["at"]):
+        try:
+            _handle(adapter, entry["event"], payload, recorder)
+        finally:
+            recorder.flush()
 
 
 #: ``doctor`` only sends a test span when asked to with this flag.
@@ -181,6 +299,8 @@ def _doctor(argv=()):
         )
     sys.stderr.write("spooled spans     %d bytes\n" % spool.total_bytes(base))
     sys.stderr.write("quarantined       %s\n" % _quarantine_line(base))
+    sys.stderr.write("last export       %s\n" % _export_line(base))
+    sys.stderr.write("unprocessed       %s\n" % _journal_line(base))
     if config_module.is_disabled():
         sys.stderr.write("\nhooks are DISABLED via %s\n" % config_module.DISABLED_ENV)
         return 0
@@ -213,6 +333,44 @@ def _doctor(argv=()):
     return 0
 
 
+def _ago(unix):
+    return "%.1fh ago" % (max(time.time() - unix, 0) / 3600)
+
+
+def _export_line(config):
+    """How sending has gone, and what to do about it (item 45)."""
+    from . import exporter
+
+    health = exporter.read_health(config)
+    parts = []
+    if health.get("last_success_unix"):
+        parts.append("worked %s" % _ago(health["last_success_unix"]))
+    if health.get("last_error"):
+        parts.append("%s %s%s" % (
+            "FAILING" if health.get("failing") else "failed",
+            _ago(health["last_error_unix"]),
+            " (%s%s)" % (health["last_error"], _EXPORT_ADVICE.get(health["last_error"], "")),
+        ))
+    if exporter.proxy_configured():
+        parts.append("through a proxy")
+    return "; ".join(parts) or "none yet"
+
+
+_EXPORT_ADVICE = {
+    "tls_untrusted": ": set CONVIVA_CA_BUNDLE to your root certificate",
+    "proxy": ": check HTTPS_PROXY, or allow the gateway through it",
+    "dns": ": the gateway's name does not resolve here",
+}
+
+
+def _journal_line(config):
+    kept = journal.summary(config)
+    line = "%d event(s) waiting to be played back" % kept["events"]
+    if kept["dropped_events"]:
+        line += "; %d LOST" % kept["dropped_events"]
+    return line
+
+
 def _hooks_line(agent, config):
     """Whether the agent's config still has our hooks (E1)."""
     import os
@@ -220,6 +378,9 @@ def _hooks_line(agent, config):
     from . import hookcheck, install
 
     entry = hookcheck.read_registry(config.state_dir)["agents"].get(agent)
+    twice = hookcheck.double_install(config.state_dir, agent)
+    if twice:
+        return "INSTALLED TWICE: %s" % hookcheck.double_install_advice(agent, twice)
     if not entry:
         return "not installed by install.sh (plugin installs are checked by the agent)"
     if not os.path.isdir(install.plugin_dir(agent)):

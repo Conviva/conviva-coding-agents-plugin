@@ -195,6 +195,13 @@ ENDUSER_ID = "enduser.id"
 #: cannot have ``agent`` be a string and an object at once.
 AGENT = "agent.name"
 AGENT_VERSION = "agent.version"
+#: Which set of hooks produced the span, as against the application they ran
+#: in: Cursor also runs the hooks in ``~/.claude/settings.json``.
+HOOK_ADAPTER = "agent.hook.adapter"
+#: The application the hooks ran in, and what gave it away: ``payload``,
+#: ``transcript_path`` or ``process``.
+HOST_APPLICATION = "agent.host.name"
+DETECTION_SOURCE = "agent.detection_source"
 #: Where ``agent.version`` came from: ``payload``, ``session_file`` (the
 #: transcript or rollout the running process writes) or ``executable`` (what is
 #: installed on PATH, which can lag a long-running session). Not
@@ -209,7 +216,23 @@ PERMISSION_MODE = "permission_mode"
 SESSION_SOURCE = "session.source"
 SESSION_END_REASON = "session.end_reason"
 TURN_INDEX = "turn.index"
+#: Inputs a running turn received after its first, in order, as a string list.
+TURN_LATER_INPUTS = "turn.later_inputs"
 TURN_ID = "turn.id"
+#: Set when the turn's opening hook never ran and it was opened by a later one.
+TURN_START_INFERRED = "turn.start_inferred"
+#: Who a turn's prompt came from, as the agent itself recorded it: ``human``,
+#: ``task-notification``, ``peer``, ``sdk``. Absent when the agent says nothing.
+MESSAGE_SOURCE = "message.source"
+#: The agent's finer word for the same thing (Claude Code's ``promptSource``).
+MESSAGE_PROMPT_SOURCE = "message.prompt_source"
+#: The session this one was started from: a subagent's parent conversation, or
+#: the session a fork was taken from.
+SESSION_PARENT_ID = "session.parent_id"
+#: The session continues an earlier one (same id) instead of starting fresh.
+SESSION_RESUMED = "session.resumed"
+#: Why a span has no token counts: the agent does not record them anywhere.
+USAGE_UNAVAILABLE = "usage.unavailable"
 TOOL_USE_ID = "tool.use_id"
 TOOL_OK = "tool.ok"
 #: The same three names Lantern reads. Before the prefix was dropped these were
@@ -217,6 +240,14 @@ TOOL_OK = "tool.ok"
 #: unprefixed they are simply the same attribute, written once.
 TOOL_ERROR = LANTERN_TOOL_ERROR
 TOOL_FAILURE_TYPE = "tool.failure_type"
+TOOL_EXIT_CODE = "tool.exit_code"
+TOOL_STDERR = "tool.stderr"
+#: Where a result the hook did not carry was read from.
+TOOL_RESULT_SOURCE = "tool.result_source"
+#: Everything on a per-request span sits under this, and the span is not typed
+#: as an LLM call. The turn's summary already holds the same tokens under the
+#: usual names, so anything adding those up must not find them twice.
+LLM_REQUEST_PREFIX = "llm_request."
 TOOL_INPUT = LANTERN_TOOL_INPUT
 TOOL_OUTPUT = LANTERN_TOOL_OUTPUT
 
@@ -225,10 +256,21 @@ TOOL_OUTPUT = LANTERN_TOOL_OUTPUT
 #: actually starting.
 PERMISSION_DECISION = "permission.decision"
 PERMISSION_WAIT_MS = "permission.wait_ms"
+#: Set when the end of the wait was worked out rather than seen: the first
+#: thing the agent did afterwards.
+PERMISSION_WAIT_INFERRED = "permission.wait_inferred"
 
 SUBAGENT_ID = "subagent.id"
 SUBAGENT_TYPE = "subagent.type"
 SUBAGENT_STATUS = "subagent.status"
+#: A subagent's final report to whoever started it.
+SUBAGENT_OUTPUT = "subagent.output"
+#: How many subagents deep the work ran: 1 for one the main loop started.
+#: Absent on the main loop's own spans.
+AGENT_DEPTH = "agent.depth"
+#: ``transcript`` when a subagent's end is its last recorded activity, because
+#: the stop hook ran long after.
+SUBAGENT_END_SOURCE = "subagent.end_source"
 
 COMPACT_TRIGGER = "compact.trigger"
 COMPACT_CONTEXT_TOKENS = "compact.context_tokens"
@@ -245,10 +287,24 @@ MODEL_PARAMS_PREFIX = "model.param."
 #: Set when a value was truncated to fit ``max_attribute_chars``, so a reader
 #: can tell a short tool output from a clipped one.
 TRUNCATED_SUFFIX = ".truncated"
+#: With it, how many characters the value had before it was cut.
+ORIGINAL_LENGTH_SUFFIX = ".original_length"
 
 #: Marks spans reconstructed from a transcript after the fact (matrix item 42)
 #: rather than observed live. Their timings come from transcript stamps.
 BACKFILLED = "backfilled"
+
+#: Set on spans made from an event the hook could not deal with at the time and
+#: the flusher played back later. Their times are the event's own.
+REPLAYED = "replayed"
+
+#: What a session has produced so far, on its turn and session spans, so what
+#: was stored can be compared with what was sent (item 47). The span they are
+#: on is included.
+EVENTS_RECEIVED = "session.events_received"
+EVENTS_FAILED = "session.events_failed"
+SPANS_EMITTED = "session.spans_emitted"
+SPANS_DROPPED_PREFIX = "session.spans_dropped."
 
 #: Set when a span was closed by a later hook because its own closing hook
 #: never fired (an interrupted turn, say). Its end time is the last moment the
@@ -294,6 +350,13 @@ SPAN_SESSION = "session"
 SPAN_TURN = "turn"
 SPAN_TOOL = "tool"
 SPAN_LLM = "llm"
+#: A prompt the moment it was submitted. The turn span carries it too, but only
+#: once the turn has ended, which not every turn is seen to do.
+SPAN_USER_PROMPT = "user_prompt"
+#: Time a tool call spent waiting for a person, as a child of the call.
+SPAN_PERMISSION_WAIT = "permission_wait"
+#: One model request (item 17). Off by default: ``llmRequestSpans``.
+SPAN_LLM_REQUEST = "llm_request"
 SPAN_SUBAGENT = "subagent"
 #: Emitted only by ``doctor``. Never by a hook.
 SPAN_DOCTOR = "doctor"

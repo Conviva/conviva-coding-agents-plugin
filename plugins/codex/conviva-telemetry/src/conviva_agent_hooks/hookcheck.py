@@ -16,10 +16,12 @@ uninstalled from is never touched again.
 """
 
 import json
+import glob
 import os
+import re
 import time
 
-from . import install
+from . import install, locks
 
 #: Kept in ``<state dir>/health``.
 DIRECTORY = "health"
@@ -40,6 +42,9 @@ ADOPTED = "adopted"
 MISSING = "missing"
 BROKEN = "broken"
 UNREADABLE = "unreadable"
+#: In place, but the agent is told not to run them. Someone's choice: reported,
+#: never undone.
+DISABLED = "disabled"
 #: The hooks come from the agent's own plugin or extension instead (E7).
 PLUGIN_MANAGED = "plugin_managed"
 
@@ -77,6 +82,15 @@ def read_registry(state_dir):
     registry.setdefault("removed", [])
     registry.setdefault("removed_unix", {})
     return registry
+
+
+def registry_lock(state_dir):
+    """Hold while changing an agent's hooks, from deciding to to recording it.
+
+    A repair that had read the registry before an uninstall would otherwise put
+    the hooks back right after they were taken out (action item 46).
+    """
+    return locks.held_once(os.path.join(directory(state_dir), REGISTRY + ".lock"))
 
 
 def record_install(state_dir, agent, target, removed=False, watch_new=None):
@@ -154,7 +168,33 @@ def inspect(agent, target):
         return MISSING, sorted(missing)
     if broken:
         return BROKEN, []
+    if _switched_off(agent, existing, hooks):
+        return DISABLED, []
     return OK, []
+
+
+def _switched_off(agent, settings, hooks):
+    """Does the agent's own config stop it running the hooks it lists?"""
+    if agent == "claude-code":
+        return settings.get("disableAllHooks") is True
+    if agent != "gemini-cli":
+        return False
+    switches = settings.get("hooksConfig")
+    if not isinstance(switches, dict):
+        return False
+    if switches.get("enabled") is False:
+        return True
+    # ``/hooks disable`` lists hooks here by name, or command without one.
+    disabled = switches.get("disabled")
+    if not isinstance(disabled, list):
+        return False
+    return any(
+        (hook.get("name") or hook.get("command")) in disabled
+        for entries in hooks.values() if isinstance(entries, list)
+        for entry in entries if isinstance(entry, dict)
+        for hook in entry.get("hooks") or () if isinstance(hook, dict)
+        and install.MARKER in str(hook.get("command"))
+    )
 
 
 def plugin_managed(agent, target):
@@ -175,7 +215,68 @@ def plugin_managed(agent, target):
         )
     if agent == "gemini-cli":
         return os.path.isdir(os.path.expanduser(os.path.join("~", ".gemini", "extensions", PLUGIN_NAME)))
+    if agent == "codex":
+        try:
+            path = os.path.join(os.path.dirname(target), "config.toml")
+            with open(path, "r", encoding="utf-8") as handle:
+                return _codex_plugin_enabled(handle.read())
+        except OSError:
+            return False
+    if agent == "cursor":
+        plugins = os.path.join(os.path.dirname(target), "plugins")
+        return any(
+            glob.glob(os.path.join(glob.escape(plugins), *pattern, PLUGIN_NAME))
+            for pattern in (("local",), ("cache", "*"))
+        )
     return False
+
+
+def _codex_plugin_enabled(text):
+    """Whether ``[plugins."conviva-telemetry@…"]`` is there and not disabled.
+
+    Read by hand: ``tomllib`` needs Python 3.11 and this runs on 3.9.
+    """
+    ours = False
+    enabled = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            ours = re.match(r'^\[plugins\."?%s(@|"|\])' % re.escape(PLUGIN_NAME), line) is not None
+            enabled = enabled or ours
+        elif ours and re.match(r"^enabled\s*=\s*false\b", line):
+            return False
+    return enabled
+
+
+# --- installed twice (action item 6) --------------------------------------------
+
+
+def double_install(state_dir, agent):
+    """``plugin`` or ``two_copies`` if every event is recorded twice, else ``None``."""
+    entry = read_registry(state_dir)["agents"].get(agent) or {}
+    target = entry.get("target") or os.path.expanduser(install.TARGETS[agent][1])
+    hooks = _read(target).get("hooks")
+    if not isinstance(hooks, dict):
+        return None
+    ours = [
+        {_script_of(command) for command in _our_commands(entries)}
+        for entries in hooks.values() if isinstance(entries, list)
+    ]
+    if not any(ours):
+        return None
+    if plugin_managed(agent, target):
+        return "plugin"
+    return "two_copies" if any(len(scripts) > 1 for scripts in ours) else None
+
+
+def double_install_advice(agent, kind):
+    if kind == "plugin":
+        return (
+            "the %s plugin and the shell installer are both active, so everything is "
+            "recorded twice. Keep one: disable the plugin in %s, or run "
+            "'conviva-agent-hook install %s --uninstall'" % (PLUGIN_NAME, agent, agent)
+        )
+    return "its config runs the hooks of two copies of this plugin; reinstall to keep one"
 
 
 def check(state_dir, repair=True, logger=None, now=None):
@@ -221,7 +322,11 @@ def check(state_dir, repair=True, logger=None, now=None):
             result["missing_events"] = missing
         if status in (MISSING, BROKEN) and repair:
             try:
-                install.install(agent, target=target, state_dir=state_dir)
+                with registry_lock(state_dir):
+                    # An uninstall may have finished since the registry was read.
+                    if agent in read_registry(state_dir)["removed"]:
+                        continue
+                    install.install(agent, target=target, state_dir=state_dir)
                 result["status"] = ADOPTED if entry.get("new") else REPAIRED
                 result["repaired_unix"] = now
                 result["repairs"] = int(result.get("repairs") or 0) + 1

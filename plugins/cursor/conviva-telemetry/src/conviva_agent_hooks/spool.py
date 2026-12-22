@@ -18,11 +18,15 @@ import json
 import os
 import time
 
+from . import locks
+from .locks import fcntl
+
 SPOOL_SUFFIX = ".ndjson"
 
-#: Past this, the flusher starts dropping the oldest spool files. A collector
-#: that has been unreachable for days should not fill the user's disk.
-MAX_SPOOL_BYTES = 32 * 1024 * 1024
+#: Past this, the flusher starts dropping the oldest spans (``spoolMaxMb``).
+#: Meant to hold at least a week without a connection (action item 42), while
+#: not filling the user's disk if there never is one again.
+MAX_SPOOL_BYTES = 256 * 1024 * 1024
 
 #: Spans are queued as JSON, so the byte ids have to be hex on the way through.
 _BYTE_FIELDS = ("trace_id", "span_id", "parent_span_id")
@@ -49,29 +53,49 @@ def _decode(span):
     return decoded
 
 
-def path_for(config, session_key):
-    from .state import safe_name
+def path_for(config, session_key, agent=None):
+    """One file per agent and session, so a batch never mixes two agents.
 
-    return os.path.join(config.spool_dir, safe_name(session_key) + SPOOL_SUFFIX)
+    The flusher routes and labels a whole file by its agent.
+    """
+    from .state import file_stem
+
+    return os.path.join(config.spool_dir, file_stem(session_key, agent) + SPOOL_SUFFIX)
 
 
-def append(config, session_key, spans):
+def append(config, session_key, spans, agent=None):
     """Queue finished spans. Returns the number of lines now in the file."""
     if not spans:
         return 0
-    path = path_for(config, session_key)
+    path = path_for(config, session_key, agent)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     payload = "".join(
         json.dumps(_encode(span), separators=(",", ":")) + "\n" for span in spans
     )
-    # O_APPEND makes each write atomic up to PIPE_BUF-ish sizes on POSIX, which
-    # is what keeps parallel PostToolUse hooks from shredding each other's lines.
-    handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        os.write(handle, payload.encode("utf-8"))
-    finally:
-        os.close(handle)
+    _append_bytes(path, payload.encode("utf-8"))
     return len(spans)
+
+
+def _append_bytes(path, data):
+    """Add whole lines to a spool file that a flusher may be taking away.
+
+    A flusher claims a file by renaming it, reads it and deletes it. A writer
+    that had it open by then would add its lines to a file already read. The
+    lock makes the two take turns, and a writer whose file is gone by the time
+    it gets the lock starts again with a new one.
+    """
+    while True:
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                if not locks.same_file(handle, path):
+                    continue
+            while data:
+                data = data[os.write(handle, data):]
+            return
+        finally:
+            os.close(handle)
 
 
 def write_spans(path, spans):
@@ -115,8 +139,8 @@ def _size(path):
         return 0
 
 
-def pending_bytes(config, session_key):
-    return _size(path_for(config, session_key))
+def pending_bytes(config, session_key, agent=None):
+    return _size(path_for(config, session_key, agent))
 
 
 #: Touched every time a flusher runs. The spool file's own mtime cannot answer
@@ -150,6 +174,37 @@ def seconds_since_flush(config):
     return time.time() - stamp
 
 
+#: When a flusher was first started that has not been seen to run since.
+SPAWN_MARKER = "last-spawn"
+
+#: A flusher that cannot get the lock leaves no trace, but the one holding it
+#: runs at most two minutes.
+STUCK_AFTER_SECONDS = 150.0
+
+
+def mark_spawned(config):
+    path = os.path.join(config.state_dir, SPAWN_MARKER)
+    if _mtime(path) > _mtime(_marker_path(config)):
+        return  # an earlier one has not run yet; keep its time
+    try:
+        os.makedirs(config.state_dir, exist_ok=True)
+        with open(path, "a"):
+            pass
+        os.utime(path, None)
+    except OSError:
+        pass
+
+
+def flusher_stuck(config):
+    """Whether flushers get started on this machine but never run."""
+    spawned = _mtime(os.path.join(config.state_dir, SPAWN_MARKER))
+    return bool(
+        spawned
+        and spawned > _mtime(_marker_path(config))
+        and time.time() - spawned > STUCK_AFTER_SECONDS
+    )
+
+
 def claim(path):
     """Rename a spool file aside so a flusher owns it exclusively.
 
@@ -170,6 +225,9 @@ def read_spans(path):
     spans = []
     try:
         with open(path, "r", encoding="utf-8") as handle:
+            if fcntl is not None:
+                # Let a hook that was already writing finish; see _append_bytes.
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -223,11 +281,7 @@ def restore(path):
         if os.path.exists(original):
             with open(path, "r", encoding="utf-8") as source:
                 data = source.read()
-            handle = os.open(original, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
-                os.write(handle, data.encode("utf-8"))
-            finally:
-                os.close(handle)
+            _append_bytes(original, data.encode("utf-8"))
             discard(path)
         else:
             os.rename(path, original)
@@ -235,31 +289,80 @@ def restore(path):
         pass
 
 
-def enforce_cap(config, max_bytes=MAX_SPOOL_BYTES):
-    """Drop the oldest spool files once the queue exceeds ``max_bytes``."""
+def enforce_cap(config, max_bytes=None):
+    """Drop the oldest spans once the queue exceeds ``max_bytes``.
+
+    Returns how many files lost spans. A file is trimmed rather than deleted
+    when that is enough: one long session's week of spans is one file.
+    """
+    if max_bytes is None:
+        max_bytes = getattr(config, "spool_max_bytes", None) or MAX_SPOOL_BYTES
     paths = list_files(config)
-    total = sum(_size(path) for path in paths)
-    dropped = 0
-    lost = 0
+    excess = sum(_size(path) for path in paths) - max_bytes
+    shortened = 0
     for path in paths:
-        if total <= max_bytes:
+        if excess <= 0:
             break
-        size = _size(path)
-        lost += _line_count(path)
-        discard(path)
-        total -= size
-        dropped += 1
-    if lost:
-        # Counted where the heartbeat (F1) reads every other loss from.
-        from . import quarantine
+        claimed = claim(path)
+        if claimed is None:
+            continue
+        size = _size(claimed)
+        spans = read_spans(claimed)
+        kept = [] if size <= excess else _newest(spans, size - excess)
+        lost = len(spans) - len(kept)
+        if kept:
+            write_spans(claimed, kept)
+            excess -= size - _size(claimed)
+            restore(claimed)
+        else:
+            discard(claimed)
+            excess -= size
+        shortened += 1
+        _note_lost(config, spans[:lost])
+    return shortened
 
-        quarantine.count(config, "spool_dropped_spans", lost)
-    return dropped
+
+def _newest(spans, max_bytes):
+    """The spans at the end of the list that fit in ``max_bytes``."""
+    total = 0
+    for index in range(len(spans) - 1, -1, -1):
+        total += len(json.dumps(_encode(spans[index]), separators=(",", ":")).encode("utf-8")) + 1
+        if total > max_bytes:
+            return spans[index + 1:]
+    return spans
 
 
-def _line_count(path):
+def _note_lost(config, spans):
+    """Count evicted spans for the machine, and for the session they were from."""
+    if not spans:
+        return
+    # Counted where the heartbeat (F1) reads every other loss from.
+    from . import quarantine, semconv, state
+
+    quarantine.count(config, "spool_dropped_spans", len(spans))
+    attributes = spans[0].get("attributes") or {}
+    session_key = attributes.get("session.id")
+    agent = attributes.get(semconv.HOOK_ADAPTER) or attributes.get(semconv.AGENT)
+    if not session_key or not os.path.exists(state.path_for(config, session_key, agent)):
+        return
+
+    def mutate(current):
+        dropped = current.setdefault("counts", {}).setdefault("dropped", {})
+        dropped["spool_full"] = dropped.get("spool_full", 0) + len(spans)
+
     try:
-        with open(path, "rb") as handle:
-            return sum(1 for line in handle if line.strip())
+        state.update(config, session_key, mutate, agent=agent)
     except OSError:
-        return 0
+        pass
+
+
+def oldest_unix(config):
+    """When the span that has waited longest was written, or ``None``."""
+    for path in list_files(config):
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                span = json.loads(handle.readline())
+            return int(span["end_time_unix_nano"]) / 1e9
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None

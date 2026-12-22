@@ -19,7 +19,10 @@ import json
 import os
 import time
 
-from . import hookcheck, ids, native_otel, quarantine, semconv, spool
+from . import (
+    exporter, hookcheck, ids, journal, native_otel, quarantine, semconv, spool, stats,
+)
+from .host import environment_type
 
 DAILY_SECONDS = 24 * 3600
 
@@ -134,25 +137,6 @@ def request(config, agent):
 # --- the span ------------------------------------------------------------------
 
 
-def environment_type(env=None):
-    """Where the agent runs, coarsely: the thing that explains odd fleets."""
-    env = os.environ if env is None else env
-    if any(env.get(name) for name in ("CI", "GITHUB_ACTIONS", "GITLAB_CI", "BUILDKITE",
-                                      "JENKINS_URL", "TF_BUILD")):
-        return "ci"
-    if env.get("CODESPACES"):
-        return "codespace"
-    if env.get("REMOTE_CONTAINERS") or os.path.exists("/.dockerenv") or os.path.exists(
-        "/run/.containerenv"
-    ):
-        return "container"
-    if env.get("WSL_DISTRO_NAME"):
-        return "wsl"
-    if env.get("SSH_CONNECTION") or env.get("SSH_TTY"):
-        return "ssh"
-    return "desktop"
-
-
 def _agents(config):
     registry = hookcheck.read_registry(config.state_dir)
     known = set(registry["agents"])
@@ -209,6 +193,17 @@ def build(config, agent, trigger, now=None, env=None):
         PREFIX + "dropped.partially_rejected": held["partially_rejected_spans"],
         PREFIX + "capture_content": bool(config.capture_content),
     }
+    attributes.update(_hook_attributes(stats.read(config, agent)))
+    kept = journal.summary(config)
+    attributes[PREFIX + "journal_events"] = kept["events"]
+    attributes[PREFIX + "dropped.journal_events"] = kept["dropped_events"]
+    oldest = spool.oldest_unix(config)
+    if oldest:
+        attributes[PREFIX + "spool_oldest_hours"] = round(max(now - oldest, 0) / 3600, 2)
+    attributes.update(_export_attributes(exporter.read_health(config), now))
+    twice = hookcheck.double_install(config.state_dir, agent)
+    if twice:
+        attributes[PREFIX + "double_install"] = twice
     if seen.get("agent_version"):
         attributes[PREFIX + "agent_version"] = seen["agent_version"]
         attributes[semconv.AGENT_VERSION] = seen["agent_version"]
@@ -246,6 +241,41 @@ def build(config, agent, trigger, now=None, env=None):
     }
 
 
+def _hook_attributes(counted):
+    """How the hooks themselves are doing (action items 41 and 50)."""
+    timing = counted.get("timing") or {}
+    attributes = {
+        PREFIX + "hooks_run": int(counted.get("hooks") or 0),
+        PREFIX + "hook_timeouts": int(counted.get("timeouts") or 0),
+        PREFIX + "hook_failures": int(counted.get("failures") or 0),
+    }
+    for name, share in (("hook_ms_p50", 0.5), ("hook_ms_p95", 0.95)):
+        value = stats.percentile(timing, share)
+        if value is not None:
+            attributes[PREFIX + name] = value
+    if timing.get("max") is not None:
+        attributes[PREFIX + "hook_ms_max"] = timing["max"]
+    unhandled = counted.get("unhandled") or {}
+    if unhandled:
+        # One string: the names are the agent's, not ours to make keys of.
+        attributes[PREFIX + "unhandled_events"] = ",".join(
+            "%s:%d" % item for item in sorted(unhandled.items())
+        )
+    return attributes
+
+
+def _export_attributes(health, now):
+    """Why sending failed, told once it works again (action item 45)."""
+    attributes = {PREFIX + "export_failures": int(health.get("failures") or 0)}
+    if health.get("last_error"):
+        attributes[PREFIX + "last_export_error"] = health["last_error"]
+        attributes[PREFIX + "hours_since_export_error"] = round(
+            max(now - (health.get("last_error_unix") or now), 0) / 3600, 2
+        )
+    attributes[PREFIX + "proxy_configured"] = exporter.proxy_configured()
+    return attributes
+
+
 def maybe_send(config, logger=None, now=None, env=None):
     """Spool a heartbeat for each agent that is due one. Returns how many."""
     if not getattr(config, "heartbeat", True):
@@ -278,6 +308,7 @@ def maybe_send(config, logger=None, now=None, env=None):
                 logger.debug("heartbeat for %s failed: %r" % (agent, exc))
             continue
         sent[agent] = int(now)
+        stats.reset_timing(config, agent)
         count += 1
         try:
             os.unlink(_due_path(config, agent))

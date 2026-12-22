@@ -27,7 +27,7 @@ import json
 import os
 import time
 
-from . import spool
+from . import locks, spool
 
 DIRECTORY = "quarantine"
 META_SUFFIX = ".meta.json"
@@ -188,14 +188,15 @@ def count(config, key, amount):
     if not amount:
         return
     try:
-        ledger = read_ledger(config)
-        ledger[key] = int(ledger.get(key) or 0) + int(amount)
-        ledger["updated_unix"] = int(time.time())
-        os.makedirs(directory(config), exist_ok=True)
-        temp = _ledger_path(config) + ".tmp-%d" % os.getpid()
-        with open(temp, "w", encoding="utf-8") as handle:
-            json.dump(ledger, handle)
-        os.replace(temp, _ledger_path(config))
+        with locks.held(_ledger_path(config) + ".lock"):
+            ledger = read_ledger(config)
+            ledger[key] = int(ledger.get(key) or 0) + int(amount)
+            ledger["updated_unix"] = int(time.time())
+            os.makedirs(directory(config), exist_ok=True)
+            temp = _ledger_path(config) + ".tmp-%d" % os.getpid()
+            with open(temp, "w", encoding="utf-8") as handle:
+                json.dump(ledger, handle)
+            os.replace(temp, _ledger_path(config))
     except (OSError, ValueError, TypeError):
         pass
 

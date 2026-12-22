@@ -12,6 +12,7 @@ not catch a secret that looks like ordinary prose. Treat it as reducing
 exposure, not eliminating it, and keep content capture off for sensitive repos.
 """
 
+import json
 import re
 
 REDACTED = "[redacted]"
@@ -86,17 +87,81 @@ def truncate(text, limit):
     return text, False
 
 
+def parse_structure(text):
+    """The object or array ``text`` is the JSON of, or ``None``."""
+    stripped = text.strip() if isinstance(text, str) else ""
+    if not (stripped[:1] + stripped[-1:] in ("{}", "[]")):
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, (dict, list)) else None
+
+
+def dump(value):
+    return json.dumps(value, separators=(",", ":"), default=str)
+
+
+def truncate_structure(value, limit):
+    """``value`` as JSON of at most ``limit`` characters that still parses.
+
+    Cutting the text of a JSON document leaves something no reader can load.
+    Long strings are shortened first, then long lists and objects, each saying
+    what was left out. Returns ``(json_text, original_length)``, the length
+    being ``None`` when nothing was cut.
+    """
+    text = dump(value)
+    if not limit or len(text) <= limit:
+        return text, None
+    string_cap, item_cap = limit, 1024
+    while string_cap >= 16:
+        shorter = dump(_shorten(value, string_cap, item_cap))
+        if len(shorter) <= limit:
+            return shorter, len(text)
+        string_cap //= 2
+        item_cap = max(item_cap // 2, 4)
+    return dump({"truncated": True}), len(text)
+
+
+def _shorten(value, string_cap, item_cap, depth=0):
+    if isinstance(value, str):
+        return value if len(value) <= string_cap else value[:string_cap] + "…"
+    if depth > 8 and isinstance(value, (dict, list)):
+        return "…"
+    if isinstance(value, dict):
+        kept = {
+            str(key)[:string_cap]: _shorten(item, string_cap, item_cap, depth + 1)
+            for key, item in list(value.items())[:item_cap]
+        }
+        if len(value) > item_cap:
+            kept["…"] = "%d more" % (len(value) - item_cap)
+        return kept
+    if isinstance(value, (list, tuple)):
+        kept = [_shorten(item, string_cap, item_cap, depth + 1) for item in value[:item_cap]]
+        if len(value) > item_cap:
+            kept.append("… %d more" % (len(value) - item_cap))
+        return kept
+    return value
+
+
+#: Nothing real nests this deep, and what is not looked at is not sent.
+MAX_SCRUB_DEPTH = 64
+
+
 def scrub_structure(value, depth=0):
     """Scrub recursively through dicts and lists from a tool input payload."""
-    if depth > 8:
-        return value
+    if depth > MAX_SCRUB_DEPTH and isinstance(value, (dict, list)):
+        return REDACTED
     if isinstance(value, dict):
         cleaned = {}
         for key, item in value.items():
             if isinstance(key, str) and _SENSITIVE_KEYS.search(key):
                 cleaned[key] = REDACTED
             else:
-                cleaned[key] = scrub_structure(item, depth + 1)
+                cleaned[scrub(key) if isinstance(key, str) else key] = scrub_structure(
+                    item, depth + 1
+                )
         return cleaned
     if isinstance(value, list):
         return [scrub_structure(item, depth + 1) for item in value]

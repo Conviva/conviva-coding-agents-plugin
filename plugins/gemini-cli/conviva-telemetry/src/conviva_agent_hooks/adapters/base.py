@@ -14,6 +14,8 @@ import hashlib
 import json
 import re
 
+from .. import recorder as recorder_module
+
 
 class Adapter(object):
     #: Value of the ``agent.name`` attribute, and the name used on the
@@ -37,6 +39,24 @@ class Adapter(object):
 
     def cwd(self, payload):
         return payload.get("cwd") or None
+
+    @staticmethod
+    def open_turn_key(recorder):
+        """The turn an event without a turn id belongs to.
+
+        When none is open, a key of its own: a fixed fallback such as
+        ``turn-1`` gives every such turn the same trace and span ids (item 4).
+        """
+        return (
+            recorder.recall("turn_key")
+            or recorder.open_turn()[0]
+            or "turn-unmatched-%x" % recorder_module.now_nanos()
+        )
+
+    @staticmethod
+    def new_turn_key(recorder):
+        """A key for the turn a prompt without a turn id starts."""
+        return "turn-%d-%x" % (recorder.open_turn()[1] + 1, recorder_module.now_nanos())
 
     #: Executable names to trace the agent's version back from, and the npm
     #: package names that count as the agent's own ``package.json``. See
@@ -87,13 +107,28 @@ def _snake(event):
     return spaced.lower().replace("-", "_").replace(".", "_")
 
 
+def input_digest(tool_name, tool_input):
+    """Identifies a call by what it does, for matching two hooks' views of it.
+
+    One hook may give the input as an object and another as its JSON text, and
+    a permission prompt may add a ``description`` for the person reading it.
+    """
+    if isinstance(tool_input, str):
+        try:
+            tool_input = json.loads(tool_input)
+        except ValueError:
+            pass
+    if isinstance(tool_input, dict):
+        tool_input = {k: v for k, v in tool_input.items() if k != "description"}
+    return digest_key(tool_name, tool_input)
+
+
 def digest_key(*parts):
     """A short stable key for agents that do not hand out tool-call ids.
 
     Gemini CLI and Cursor's shell hooks identify a call only by its arguments,
-    so the key is a hash of those. Two *identical* calls inside one turn
-    therefore collapse into one span — an accepted limitation, recorded here
-    because it is invisible at the call site.
+    so the key is a hash of those. Two *identical* calls inside one turn share
+    it; pass ``repeatable=True`` to the recorder, which then numbers them.
     """
     hasher = hashlib.sha256()
     for part in parts:

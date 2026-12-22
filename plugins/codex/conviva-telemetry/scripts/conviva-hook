@@ -9,12 +9,78 @@
 # Override the interpreter with CONVIVA_PYTHON if python3 is not the right one,
 # and the engine location with CONVIVA_HOOK_ENGINE (the directory *containing*
 # conviva_agent_hooks/).
+#
+# If Python is missing or will not start, the event is kept in the journal
+# directory for the first flush that has a working Python (src/
+# conviva_agent_hooks/journal.py). That file is the raw event, so it is written
+# only when content capture is on, and readable by its owner alone.
+
+payload=$(cat 2>/dev/null)
+
+# Is $1 a Python that can run? macOS ships a /usr/bin/python3 that only offers
+# to install the developer tools, with a dialog, when they are missing.
+usable() {
+    found=$(command -v "$1" 2>/dev/null) || return 1
+    [ -n "$found" ] || return 1
+    if [ "$found" = /usr/bin/python3 ] && [ "$(uname -s)" = Darwin ]; then
+        xcode-select -p >/dev/null 2>&1 || return 1
+    fi
+}
 
 PY="${CONVIVA_PYTHON:-python3}"
+if ! usable "$PY"; then
+    PY=""
+fi
+if [ -z "$PY" ] && [ -z "$CONVIVA_PYTHON" ]; then
+    # Applications started from the Dock or a menu get a short PATH, without
+    # the places Python is usually installed.
+    for candidate in /opt/homebrew/bin/python3 /usr/local/bin/python3 \
+        /Library/Frameworks/Python.framework/Versions/Current/bin/python3 \
+        "$HOME/.local/bin/python3" "$HOME/.pyenv/shims/python3" /usr/bin/python3; do
+        if usable "$candidate"; then
+            PY="$candidate"
+            break
+        fi
+    done
+fi
 
-if ! command -v "$PY" >/dev/null 2>&1; then
-    # Drain stdin so the agent does not see a broken pipe, then say nothing.
-    cat >/dev/null 2>&1
+# A setting's value in ~/.conviva/agent-hooks.json, near enough for the two
+# simple ones needed here.
+setting() {
+    sed -n 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"\{0,1\}\([^",}]*\).*/\1/p' \
+        "${CONVIVA_AGENT_CONFIG:-$HOME/.conviva/agent-hooks.json}" 2>/dev/null | head -n 1
+}
+
+is_off() {
+    case "$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d '[:space:]')" in
+        0|false|no|off|disabled) return 0 ;;
+    esac
+    return 1
+}
+
+keep() {
+    [ -n "$payload" ] && [ -n "$1" ] && [ -n "$2" ] || return 0
+    case "$1$2" in *[!A-Za-z-]*) return 0 ;; esac
+    case "$(printf '%s' "$CONVIVA_AGENT_HOOKS_DISABLED" | tr 'A-Z' 'a-z')" in
+        1|true|yes|on|enabled) return 0 ;;
+    esac
+    is_off "${CONVIVA_TRACE_CONTENT:-$(setting captureContent)}" && return 0
+    is_off "${CONVIVA_AGENT_JOURNAL:-$(setting journal)}" && return 0
+    state="${CONVIVA_AGENT_STATE_DIR:-$(setting stateDir)}"
+    state="${state:-$HOME/.conviva/agent-hooks}"
+    case "$state" in "~/"*) state="$HOME/${state#"~/"}" ;; esac
+    umask 077
+    mkdir -p "$state/journal" 2>/dev/null || return 0
+    # Nothing tidies this directory while Python is away, so stop at a few days'
+    # worth of events.
+    [ "$(ls "$state/journal" 2>/dev/null | wc -l)" -lt 5000 ] || return 0
+    name="$state/journal/$(date +%s)-$$"
+    printf '%s' "$payload" > "$name.tmp" 2>/dev/null \
+        && mv "$name.tmp" "$name.$1.$2.raw" 2>/dev/null
+}
+
+if [ -z "$PY" ]; then
+    keep "$1" "$2"
     exit 0
 fi
 
@@ -47,6 +113,13 @@ fi
 
 # stdout is swallowed because the agent parses it; stderr is left alone so the
 # agent's own debug log picks up anything the hook has to say.
-"$PY" -m conviva_agent_hooks "$@" >/dev/null
+printf '%s' "$payload" | "$PY" -m conviva_agent_hooks "$@" >/dev/null
+status=$?
+
+# The engine exits 0 whatever happens, so anything else is Python failing to
+# start it. Above 128 it was killed, after keeping the event itself.
+if [ "$status" -ne 0 ] && [ "$status" -le 128 ]; then
+    keep "$1" "$2"
+fi
 
 exit 0

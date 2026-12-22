@@ -15,7 +15,10 @@ import sys
 import time
 
 from . import config as config_module
-from . import exporter, heartbeat, hookcheck, log, quarantine, recovery, resource, semconv, spool
+from . import (
+    exporter, heartbeat, hookcheck, journal, log, quarantine, recovery, resource, semconv, spool,
+    update,
+)
 
 #: What :data:`semconv.AGENT` was called before 0.3.0. A spool file written by
 #: an older install can still be sitting on disk when the new one runs, and a
@@ -34,6 +37,13 @@ RECLAIM_AFTER_SECONDS = 300.0
 #: Stop after this long regardless. A flusher is a background process on a
 #: developer's laptop; it should never be the thing that is still running.
 MAX_RUNTIME_SECONDS = 120.0
+
+#: Files in a row that could not reach the gateway before a run gives up.
+MAX_UNREACHABLE = 3
+
+#: The limits of a flush done inside a hook, which the agent is waiting for.
+INLINE_RUNTIME_SECONDS = 3.0
+INLINE_TIMEOUT_SECONDS = 2.0
 
 try:
     import fcntl
@@ -78,7 +88,7 @@ def _release_lock(handle):
         handle.close()
 
 
-def _drain_file(config, path, logger, file_values=None):
+def _drain_file(config, path, logger, file_values=None, limits=None, stats=None):
     """Export one claimed spool file.
 
     Returns ``(spans_sent, done)``. ``done`` is false only when the file was
@@ -92,10 +102,13 @@ def _drain_file(config, path, logger, file_values=None):
 
     agent = _agent_of(spans)
     config = _routed(config, agent, file_values)
-    stats = {}
+    stats = {} if stats is None else stats
     try:
-        sent = _export(config, agent, spans, logger, stats)
+        sent = _export(config, _name_of(spans) or agent, spans, logger, stats, **(limits or {}))
+        exporter.note_result(config)
     except exporter.ExportError as exc:
+        exporter.note_result(config, exc)
+        stats["unreachable"] = exc.status is None
         # Whatever went out before the failure stays out; only the rest is
         # kept, or the next attempt would deliver those spans twice.
         remaining = spans[exc.offset:]
@@ -114,7 +127,7 @@ def _drain_file(config, path, logger, file_values=None):
         spool.discard(path)
         return 0, True
     finally:
-        quarantine.count(config, "partially_rejected_spans", stats.get("rejected", 0))
+        quarantine.count(config, "partially_rejected_spans", stats.pop("rejected", 0))
         _quarantine_oversized(config, path, agent, stats, logger)
 
     spool.discard(path)
@@ -134,14 +147,25 @@ def _quarantine_oversized(config, path, agent, stats, logger):
 
 
 def _agent_of(spans):
-    # Spool files are named per session, and a session belongs to one agent, so
-    # the agent name is uniform within a file.
+    # Whose hooks these are, which decides the project they go to. Spool files
+    # are named per agent and session, so it is uniform within a file (bar one
+    # left over from before 1.5.1).
     for span in spans:
         attributes = span.get("attributes") or {}
-        agent = attributes.get(semconv.AGENT) or attributes.get(_LEGACY_AGENT_ATTRIBUTE)
+        agent = (
+            attributes.get(semconv.HOOK_ADAPTER)
+            or attributes.get(semconv.AGENT)
+            or attributes.get(_LEGACY_AGENT_ATTRIBUTE)
+        )
         if agent:
             return agent
     return None
+
+
+def _name_of(spans):
+    """The ``agent.name`` the spans carry, for the resource to agree with."""
+    names = {(span.get("attributes") or {}).get(semconv.AGENT) for span in spans}
+    return names.pop() if len(names) == 1 else None
 
 
 def _routed(config, agent, file_values):
@@ -153,10 +177,10 @@ def _routed(config, agent, file_values):
     return config.with_project_id(project_id)
 
 
-def _export(config, agent, spans, logger, stats):
+def _export(config, agent, spans, logger, stats, **limits):
     attributes = resource.build(config, agent=agent)
     return exporter.export(
-        config, attributes, spans, version=resource.VERSION, logger=logger, stats=stats
+        config, attributes, spans, version=resource.VERSION, logger=logger, stats=stats, **limits
     )
 
 
@@ -181,7 +205,7 @@ def _retry_quarantine(config, logger, file_values, deadline):
         routed = config_for(agent)
         stats = {}
         try:
-            sent += _export(routed, agent, spans, logger, stats)
+            sent += _export(routed, _name_of(spans) or agent, spans, logger, stats)
         except exporter.ExportError as exc:
             remaining = spans[exc.offset:]
             if exc.retryable:
@@ -207,8 +231,45 @@ def _retry_quarantine(config, logger, file_values, deadline):
     return sent
 
 
-def run(final=False):
-    """Drain everything currently spooled. Returns the number of spans sent."""
+def _replay_journal(config, logger, file_values, deadline):
+    from . import cli
+
+    return journal.replay(
+        config, resource.VERSION,
+        lambda entry: cli.replay_event(entry, logger, file_values),
+        deadline, logger,
+    )
+
+
+def _upkeep(config, logger, file_values, deadline):
+    """Everything besides sending. One part failing must not stop the rest."""
+    # Events no hook finished with first: they can belong to sessions the sweep
+    # would otherwise close without them.
+    steps = (
+        ("journal replay", lambda: _replay_journal(config, logger, file_values, deadline)),
+        # Sessions that went away without SessionEnd, spooled here so this
+        # same run sends them.
+        ("recovery sweep", lambda: recovery.sweep(config, logger, file_values=file_values)),
+        # Hooks that went missing from an agent's config are put back (E1),
+        # and then the heartbeat (F1) reports the result, sent by this run.
+        ("hook check", lambda: hookcheck.check(
+            config.state_dir, repair=config.repair_hooks, logger=logger)),
+        ("heartbeat", lambda: heartbeat.maybe_send(config, logger)),
+        ("update", lambda: update.maybe_update(config, logger)),
+    )
+    for name, step in steps:
+        try:
+            step()
+        except Exception as exc:
+            logger.debug("%s failed: %r" % (name, exc))
+
+
+def run(final=False, inline=False):
+    """Drain everything currently spooled. Returns the number of spans sent.
+
+    ``inline`` is for a hook sending its own spans: one short try each and no
+    upkeep, which is left to a flusher nobody is waiting for.
+    """
     logger = log.bootstrap
     if config_module.is_disabled():
         return 0
@@ -223,33 +284,21 @@ def run(final=False):
 
     logger = log.Logger.for_config(config)
 
-    lock = _acquire_lock(config, FINAL_LOCK_WAIT_SECONDS if final else 0.0)
+    wait = FINAL_LOCK_WAIT_SECONDS if final else 1.0 if inline else 0.0
+    lock = _acquire_lock(config, wait)
     if lock is None:
         logger.debug("another flusher holds the lock; exiting")
         return 0
 
-    deadline = time.time() + MAX_RUNTIME_SECONDS
+    deadline = time.time() + (INLINE_RUNTIME_SECONDS if inline else MAX_RUNTIME_SECONDS)
+    limits = {"timeout": INLINE_TIMEOUT_SECONDS, "attempts": 1} if inline else None
     sent = 0
     try:
         # Marked up front, not on success: the point is to rate-limit how often
         # hooks spawn a flusher, and a failed attempt still counts as an attempt.
         spool.mark_flushed(config)
-        # Sessions that went away without SessionEnd, spooled here so this
-        # same run sends them.
-        try:
-            recovery.sweep(config, logger, file_values=file_values)
-        except Exception as exc:
-            logger.debug("recovery sweep failed: %s" % (exc,))
-        # Hooks that went missing from an agent's config are put back (E1),
-        # and then the heartbeat (F1) reports the result, sent by this run.
-        try:
-            hookcheck.check(config.state_dir, repair=config.repair_hooks, logger=logger)
-        except Exception as exc:
-            logger.debug("hook check failed: %r" % (exc,))
-        try:
-            heartbeat.maybe_send(config, logger)
-        except Exception as exc:
-            logger.debug("heartbeat failed: %r" % (exc,))
+        if not inline:
+            _upkeep(config, logger, file_values, deadline)
         spool.enforce_cap(config)
 
         # Files a dead flusher left claimed, before new work.
@@ -257,7 +306,7 @@ def run(final=False):
             if time.time() > deadline:
                 break
             logger.debug("reclaiming abandoned batch %s" % os.path.basename(path))
-            sent += _drain_file(config, path, logger, file_values)[0]
+            sent += _drain_file(config, path, logger, file_values, limits)[0]
 
         # Re-scan until the spool is empty. A hook that spools while this
         # flusher holds the lock spawns a flusher of its own, which finds the
@@ -270,7 +319,8 @@ def run(final=False):
         # a new file with a name already seen — skipping by "seen" would miss
         # exactly the batch this loop exists to catch.
         failed = set()
-        while True:
+        unreachable = 0
+        while unreachable < MAX_UNREACHABLE:
             fresh = [p for p in spool.list_files(config) if os.path.basename(p) not in failed]
             if not fresh or time.time() > deadline:
                 break
@@ -283,16 +333,24 @@ def run(final=False):
                 if claimed is None:
                     continue  # another flusher got there first
                 progressed = True
-                drained, done = _drain_file(config, claimed, logger, file_values)
+                stats = {}
+                drained, done = _drain_file(
+                    config, claimed, logger, file_values, limits, stats
+                )
                 sent += drained
                 if not done:
                     failed.add(os.path.basename(path))
+                unreachable = unreachable + 1 if stats.get("unreachable") else 0
+                if unreachable >= MAX_UNREACHABLE:
+                    # No connection. A week offline can leave hundreds of
+                    # files; waiting for each to time out helps nobody.
+                    break
             if not progressed:
                 break
 
         # Last, so a live session's spans are never held up behind batches
         # that may be refused again.
-        if time.time() < deadline:
+        if not inline and unreachable < MAX_UNREACHABLE and time.time() < deadline:
             try:
                 sent += _retry_quarantine(config, logger, file_values, deadline)
             except Exception as exc:

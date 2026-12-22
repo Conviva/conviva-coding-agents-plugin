@@ -79,8 +79,8 @@ That is the whole thing. It prints what it did and finishes by sending one test
 span, so you know it works before you close the terminal:
 
 ```
-Conviva coding-agent telemetry 1.5.0
-Installed 1.5.0 to ~/.conviva/coding-agents/1.5.0
+Conviva coding-agent telemetry 1.6.0
+Installed 1.6.0 to ~/.conviva/coding-agents/1.6.0
 Installed into ~/.cursor/hooks.json
 
 cursor       project eeQqMxPxoIZWpHl4OpkY2
@@ -200,7 +200,10 @@ Your OS username is collected by default. Override it with
 
 In hook spans, anything that looks like a credential (API keys, bearer tokens,
 AWS keys, JWTs, `user:token@` in a git remote) is stripped before it becomes an
-attribute.
+attribute. Until a hook has dealt with an event, the raw event is kept in
+`~/.conviva/agent-hooks/journal`, not yet redacted and readable only by you. It
+normally exists for milliseconds; one that could not be processed stays up to
+seven days. `CONVIVA_AGENT_JOURNAL=0` turns that off.
 
 Native spans are sent by the agent itself and are **not** scrubbed. With content
 on, Claude Code includes prompts and tool details in them
@@ -240,6 +243,9 @@ If something is not showing up:
 | `doctor --send` says OK, dashboard empty | Give it a minute — the flusher batches. |
 | `export REJECTED` | The project id is not entitled for this customer. |
 | Nothing at all, no log file | The agent is not running the hook. Restart the session; `doctor` says whether the entries are in the config file above. |
+| `doctor` says `INSTALLED TWICE` | A plugin and the shell installer are both active, so everything is recorded twice. Follow the advice it prints. |
+| `doctor` says `last export … FAILING` | The word in brackets is the cause: `tls_untrusted` (see below), `proxy`, `dns`, `timeout`. Spans wait in the queue until it works. |
+| `doctor` says `hooks disabled` | The agent is told not to run hooks: `hooksConfig` in Gemini CLI's settings, or `disableAllHooks` in Claude Code's. |
 | `doctor` says `hooks missing` | Something rewrote the config. The next flush from any agent puts them back; run the installer to do it now. |
 | `python3: command not found` in the agent's log | Set `CONVIVA_PYTHON` and re-run the installer. |
 | `CERTIFICATE_VERIFY_FAILED`, but `curl` to the same host works | See below. |
@@ -280,6 +286,13 @@ Everything has a working default; you only set these to change something.
 | `CONVIVA_AGENT_CAPTURE_GIT` | `true` | `false` stops shelling out to git |
 | `CONVIVA_AGENT_REPAIR_HOOKS` | `true` | `false` reports hooks missing from an agent's config instead of putting them back |
 | `CONVIVA_AGENT_HEARTBEAT` | `true` | `false` stops the daily `heartbeat` span |
+| `CONVIVA_AGENT_JOURNAL` | `true` | `false` stops keeping raw events on disk until they are processed. Off too when content capture is off |
+| `CONVIVA_AGENT_SPOOL_MAX_MB` | `256` | How much may queue while the gateway cannot be reached; the oldest spans go first |
+| `CONVIVA_AGENT_FLUSH_INLINE` | `auto` | `always` makes hooks send before they return, `never` leaves it to the background process. See [CI](#ci-containers-and-cloud-agents) |
+| `CONVIVA_AGENT_LLM_REQUEST_SPANS` | `false` | `true` adds a span per model request (Claude Code, Codex) |
+| `CONVIVA_AGENT_NAME_FROM_HOST` | `true` | `agent.name` is the application that ran the hooks, e.g. `cursor` for Claude Code hooks run by Cursor. `false` puts the hooks' own agent there |
+| `CONVIVA_AGENT_UPDATE_URL` | unset | Where to look for newer releases. See [Upgrade](#upgrade) |
+| `CONVIVA_AGENT_AUTO_UPDATE` | `false` | `true` installs them once a day |
 | `CONVIVA_PROJECT_ID` | `eeQqMxPxoIZWpHl4OpkY2` | Overrides the project for every agent |
 | `CONVIVA_PROJECT_ID_<AGENT>` | unset | Overrides one agent, e.g. `CONVIVA_PROJECT_ID_CURSOR` |
 | `CONVIVA_CUSTOMER_KEY` | `b3507c67…8204` | The `<key>.agw.conviva.com` gateway to send to |
@@ -306,8 +319,9 @@ shell profile — so `export …` in `.zshrc` is invisible to it. Put settings i
 Environment variables still win where both are set. The other keys are
 `projectId`, `projectIds` (per agent, e.g. `{"cursor": "…"}`), `customerKey`,
 `endpoint`, `captureGit`, `serviceName`, `stateDir`, `caBundle`,
-`maxAttributeChars`, `modelPrices`, `abandonAfterHours`, `repairHooks` and
-`heartbeat`. `true`/`false` may be written as JSON booleans.
+`maxAttributeChars`, `modelPrices`, `abandonAfterHours`, `repairHooks`,
+`heartbeat`, `journal`, `spoolMaxMb`, `flushInline`, `llmRequestSpans`,
+`agentNameFromHost`, `updateUrl` and `autoUpdate`. `true`/`false` may be written as JSON booleans.
 
 `abandonAfterHours` (default 12, or `CONVIVA_AGENT_ABANDON_AFTER_HOURS`) is how
 long a session can go without any hook before it is treated as gone: a crash,
@@ -337,6 +351,19 @@ because the project id is wrong or not yet entitled. Fix the project id (or
 have the project enabled) and they are sent automatically: at once after a
 configuration change, otherwise within a day.
 
+### CI, containers and cloud agents
+
+A background process does the sending, and a CI job or a cloud agent's machine
+may be gone before it runs. In CI and in Claude Code on the web, hooks therefore
+send at the end of every turn, and in a container at the end of the session,
+waiting about three seconds at most. If yours is not recognised, set
+`CONVIVA_AGENT_FLUSH_INLINE=always`.
+
+Install as part of the image or the job, for the user the agent runs as, and
+allow `https://<customer key>.agw.conviva.com` through the network policy.
+Hooks in a remote machine or container need the plugin there: an install on
+your laptop does not cover it.
+
 ## Where the data goes
 
 All four agents report to the same Conviva gateway and the same project:
@@ -360,6 +387,26 @@ to set up.
 
 Run the new installer. It drops the new version in beside the old one and moves
 the `current` symlink, so nothing in your agent config needs rewriting.
+
+The earlier version stops being used at once. To go back, run its installer
+again. Queued spans and open sessions carry over.
+
+To roll it out with a device manager, see [MDM_ROLLOUT.md](MDM_ROLLOUT.md).
+
+### Updating without one
+
+Where your organisation hosts releases, set `updateUrl` to its `latest.json`
+(built next to the release tarball) and run:
+
+```sh
+PYTHONPATH=~/.conviva/coding-agents/current/src python3 -m conviva_agent_hooks update
+```
+
+`--check` only looks. With `"autoUpdate": true` it happens once a day. The
+archive must come over HTTPS from the same host and match its checksum, and a
+new major version is never installed this way. Whoever controls that host
+controls the code your hooks run. Plugins and extensions are updated by the
+agent instead.
 
 ## Turn it off, or remove it
 

@@ -21,6 +21,7 @@ Two things shape the implementation:
 
 import json
 import os
+import re
 
 #: Read the tail in chunks this size. A few assistant entries with content
 #: comfortably fit, and the common case is satisfied by the first chunk.
@@ -212,8 +213,34 @@ def _is_prompt(entry):
     return not _is_interrupt(entry)
 
 
+def _note_request(requests, entry, key=None, usage=None):
+    """Fold one entry, met newest first, into the per-request list (item 17).
+
+    A response's lines are stamped as they complete, so its newest line is its
+    end, and the entry just before its oldest line is what the model was
+    answering, which is its start.
+    """
+    stamp = _timestamp_nanos(entry.get("timestamp"))
+    last = requests[-1] if requests else None
+    if key is None or (last and last["key"] != key):
+        if last and last["start"] is None:
+            last["start"] = stamp
+    if key is None:
+        return
+    message = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+    if not last or last["key"] != key:
+        last = {"key": key, "model": message.get("model"), "usage": usage, "end": stamp,
+                "start": None, "tool_call_ids": [], "stop_reason": message.get("stop_reason")}
+        requests.append(last)
+    content = message.get("content")
+    for block in content if isinstance(content, list) else ():
+        if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id"):
+            last["tool_call_ids"].insert(0, block["id"])
+
+
 def usage_since(
-    path, after_uuid=None, max_bytes=_MAX_USAGE_TAIL_BYTES, skip_newest_prompt=False
+    path, after_uuid=None, max_bytes=_MAX_USAGE_TAIL_BYTES, skip_newest_prompt=False,
+    requests=None,
 ):
     """Sum usage over the API calls made since the previous turn ended.
 
@@ -246,6 +273,9 @@ def usage_since(
     either boundary was reached, so the totals are a lower bound.
     ``interrupted`` is true when the range holds Claude Code's interrupt
     marker.
+
+    A list passed as ``requests`` is filled with each response on its own,
+    newest first; see :func:`_note_request`.
     """
     if not path or not os.path.isfile(path):
         return None
@@ -288,8 +318,12 @@ def usage_since(
             if skipping:
                 continue
             bounded = True
+            if requests is not None:
+                _note_request(requests, entry)
             break
         if entry.get("type") not in (None, "assistant") or entry.get("isSidechain"):
+            if requests is not None and entry.get("type") == "user":
+                _note_request(requests, entry)
             continue
         usage = _find_usage(entry)
         if not usage:
@@ -298,6 +332,8 @@ def usage_since(
         if not normalized:
             continue
         key = _message_key(entry)
+        if requests is not None:
+            _note_request(requests, entry, key, normalized)
         previous = responses.get(key)
         if previous is None:
             responses[key] = normalized
@@ -328,7 +364,8 @@ def usage_since(
 
 
 def subagent_usage(
-    path, after_uuid=None, agent_id=None, skip_keys=(), max_bytes=_MAX_USAGE_TAIL_BYTES
+    path, after_uuid=None, agent_id=None, skip_keys=(), max_bytes=_MAX_USAGE_TAIL_BYTES,
+    requests=None,
 ):
     """Sum usage over every API call a subagent made (action item B2).
 
@@ -366,12 +403,14 @@ def subagent_usage(
             if entry is not None and entry.get("uuid") == after_uuid:
                 bounded = True
                 break
-        if b'"usage"' not in line:
+        if b'"usage"' not in line and (requests is None or b'"user"' not in line):
             continue
         if wanted_agent is not None and wanted_agent not in line:
             continue
         entry = _as_json(line)
         if entry is None or entry.get("type") not in (None, "assistant"):
+            if entry is not None and requests and entry.get("type") == "user":
+                _note_request(requests, entry)
             continue
         if agent_id is not None and not (
             entry.get("isSidechain") and entry.get("agentId") == agent_id
@@ -384,6 +423,8 @@ def subagent_usage(
         key = _message_key(entry)
         if key in skip:
             continue
+        if requests is not None:
+            _note_request(requests, entry, key, normalized)
         if last_uuid is None and entry.get("uuid"):
             last_uuid = entry["uuid"]
         previous = responses.get(key)
@@ -408,6 +449,9 @@ def subagent_usage(
         "truncated": not bounded and os.path.getsize(path) > max_bytes,
     }
 
+
+#: Subagent ids reach a file name, so only plain ones are used.
+_SAFE_AGENT_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 #: Tool results Claude Code writes when the user answers No to a permission
 #: prompt. The first is the model-facing text; the second is ``toolUseResult``.
@@ -484,6 +528,118 @@ def tool_results(path, tool_use_ids, max_bytes=_CHUNK_BYTES * 4):
                 "is_error": bool(block.get("is_error")),
                 "at": _timestamp_nanos(entry.get("timestamp")),
             }
+    return found
+
+
+def subagent_meta(agent_transcript_path=None, transcript_path=None, agent_id=None):
+    """What Claude Code noted about a subagent when it started it.
+
+    ``<session>/subagents/agent-<id>.meta.json`` sits beside the subagent's own
+    transcript and names the tool call that spawned it (``toolUseId``), which
+    no hook payload does, and how deep it is nested (``spawnDepth``).
+    Returns ``{"tool_use_id", "depth"}``, each possibly ``None``.
+    """
+    path = None
+    if isinstance(agent_transcript_path, str) and agent_transcript_path.endswith(".jsonl"):
+        path = agent_transcript_path[: -len(".jsonl")] + ".meta.json"
+    elif (
+        isinstance(transcript_path, str)
+        and transcript_path.endswith(".jsonl")
+        and isinstance(agent_id, str)
+        and _SAFE_AGENT_ID.match(agent_id)
+    ):
+        path = os.path.join(
+            transcript_path[: -len(".jsonl")], "subagents", "agent-%s.meta.json" % agent_id
+        )
+    loaded = None
+    if path:
+        try:
+            with open(path, "rb") as handle:
+                loaded = _as_json(handle.read(64 * 1024))
+        except OSError:
+            pass
+    loaded = loaded or {}
+    tool_use_id, depth = loaded.get("toolUseId"), loaded.get("spawnDepth")
+    return {
+        "tool_use_id": tool_use_id if isinstance(tool_use_id, str) and tool_use_id else None,
+        "depth": depth if isinstance(depth, int) and not isinstance(depth, bool) else None,
+    }
+
+
+def last_entry_nanos(path):
+    """When the newest timestamped line of a transcript or rollout was written."""
+    if not isinstance(path, str) or not os.path.isfile(path):
+        return None
+    for line in tail_lines(path, max_bytes=_CHUNK_BYTES * 4):
+        if b'"timestamp"' not in line:
+            continue
+        entry = _as_json(line)
+        stamp = _timestamp_nanos(entry.get("timestamp")) if entry else None
+        if stamp:
+            return stamp
+    return None
+
+
+#: A fork's copied history is at the top of its file.
+_FORK_HEAD_LINES = 200
+
+
+def forked_from(path, session_id):
+    """The session this transcript was forked from, or ``None``.
+
+    No hook payload names it. A fork starts with a copy of the original's
+    entries, which either say ``forkedFrom`` or keep the original's
+    ``sessionId``.
+    """
+    if not isinstance(path, str) or not session_id:
+        return None
+    try:
+        with open(path, "rb") as handle:
+            for number, line in enumerate(handle):
+                if number >= _FORK_HEAD_LINES:
+                    break
+                entry = _as_json(line)
+                if not entry:
+                    continue
+                origin = entry.get("forkedFrom")
+                if isinstance(origin, dict):
+                    origin = origin.get("sessionId")
+                for candidate in (origin, entry.get("sessionId")):
+                    if isinstance(candidate, str) and candidate and candidate != session_id:
+                        return candidate
+    except OSError:
+        pass
+    return None
+
+
+def prompt_origin(path, prompt_id, max_bytes=_MAX_USAGE_TAIL_BYTES):
+    """Who sent the prompt ``prompt_id``: ``{"source", "prompt_source"}`` or ``None``.
+
+    No hook payload says whether a person typed a prompt. The transcript does:
+    ``origin.kind`` (``human``, ``task-notification``, ``peer``) and
+    ``promptSource`` (``typed``, ``system``, ``sdk``). A headless prompt has
+    only the second. Every entry of a turn can share its prompt id, so the
+    oldest one is the prompt that started it.
+    """
+    if not path or not prompt_id or not os.path.isfile(path):
+        return None
+    wanted = prompt_id.encode("utf-8")
+    found = None
+    for line in tail_lines(path, max_bytes=max_bytes):
+        if b'"promptSource"' not in line or wanted not in line:
+            continue
+        entry = _as_json(line)
+        if entry is None or entry.get("type") != "user" or entry.get("isMeta"):
+            continue
+        if entry.get("promptId") != prompt_id:
+            continue
+        origin = entry.get("origin")
+        kind = origin.get("kind") if isinstance(origin, dict) else None
+        prompt_source = entry.get("promptSource")
+        prompt_source = prompt_source if isinstance(prompt_source, str) else None
+        source = kind if isinstance(kind, str) and kind else prompt_source
+        if source:
+            found = {"source": source, "prompt_source": prompt_source}
     return found
 
 

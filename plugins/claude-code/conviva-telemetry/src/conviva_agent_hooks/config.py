@@ -44,6 +44,13 @@ CAPTURE_GIT_ENV = "CONVIVA_AGENT_CAPTURE_GIT"
 REPAIR_HOOKS_ENV = "CONVIVA_AGENT_REPAIR_HOOKS"
 HEARTBEAT_ENV = "CONVIVA_AGENT_HEARTBEAT"
 CAPTURE_FILE_EVENTS_ENV = "CONVIVA_AGENT_CAPTURE_FILE_EVENTS"
+UPDATE_URL_ENV = "CONVIVA_AGENT_UPDATE_URL"
+AUTO_UPDATE_ENV = "CONVIVA_AGENT_AUTO_UPDATE"
+JOURNAL_ENV = "CONVIVA_AGENT_JOURNAL"
+SPOOL_MAX_MB_ENV = "CONVIVA_AGENT_SPOOL_MAX_MB"
+FLUSH_INLINE_ENV = "CONVIVA_AGENT_FLUSH_INLINE"
+NAME_FROM_HOST_ENV = "CONVIVA_AGENT_NAME_FROM_HOST"
+LLM_REQUEST_SPANS_ENV = "CONVIVA_AGENT_LLM_REQUEST_SPANS"
 RESOURCE_ATTRS_ENV = "OTEL_RESOURCE_ATTRIBUTES"
 
 # --- Collector contract -----------------------------------------------------
@@ -262,6 +269,13 @@ class Config(object):
         ca_bundle=None,
         repair_hooks=True,
         heartbeat=True,
+        llm_request_spans=False,
+        journal=True,
+        spool_max_bytes=None,
+        flush_inline="auto",
+        name_from_host=True,
+        update_url=None,
+        auto_update=False,
     ):
         self.project_id = project_id
         self.endpoint = endpoint
@@ -295,6 +309,23 @@ class Config(object):
         self.repair_hooks = repair_hooks
         #: Send a daily health span per agent (F1).
         self.heartbeat = heartbeat
+        #: One span per model request next to each turn's summary (item 17).
+        self.llm_request_spans = llm_request_spans
+        #: Keep each raw event on disk until it is dealt with (items 39, 40).
+        #: Never written when ``capture_content`` is off.
+        self.journal = journal
+        #: ``None`` means :data:`.spool.MAX_SPOOL_BYTES`.
+        self.spool_max_bytes = spool_max_bytes
+        #: ``auto``, ``always`` or ``never``: see :func:`.host.must_send_now`.
+        self.flush_inline = flush_inline
+        #: ``agent.name`` is the application the hooks ran in. ``False`` keeps
+        #: the adapter there, as before 1.6.0; ``agent.hook.adapter`` has the
+        #: adapter either way.
+        self.name_from_host = name_from_host
+        #: Where newer releases are announced, and whether the flusher may
+        #: install them (item 63). See :mod:`.update`.
+        self.update_url = update_url
+        self.auto_update = auto_update
 
     def with_project_id(self, project_id):
         """A copy routed at a different project.
@@ -507,6 +538,23 @@ def resolve(agent=None, env=None, file_values=None):
         heartbeat=_as_bool(
             _first(env.get(HEARTBEAT_ENV), file_values.get("heartbeat")), True
         ),
+        llm_request_spans=_as_bool(
+            _first(env.get(LLM_REQUEST_SPANS_ENV), file_values.get("llmRequestSpans")), False
+        ),
+        journal=_as_bool(_first(env.get(JOURNAL_ENV), file_values.get("journal")), True),
+        spool_max_bytes=_as_int(
+            _first(env.get(SPOOL_MAX_MB_ENV), _number_text(file_values.get("spoolMaxMb"))), 0
+        ) * 1024 * 1024 or None,
+        flush_inline=_flush_inline(
+            _first(env.get(FLUSH_INLINE_ENV), file_values.get("flushInline"))
+        ),
+        name_from_host=_as_bool(
+            _first(env.get(NAME_FROM_HOST_ENV), file_values.get("agentNameFromHost")), True
+        ),
+        update_url=setting(UPDATE_URL_ENV, "updateUrl"),
+        auto_update=_as_bool(
+            _first(env.get(AUTO_UPDATE_ENV), file_values.get("autoUpdate")), False
+        ),
     )
 
 
@@ -524,6 +572,15 @@ def state_dir(env=None, file_values=None):
             file_values = {}
     chosen = _clean(env.get(STATE_DIR_ENV)) or _clean(file_values.get("stateDir"))
     return os.path.expanduser(chosen or DEFAULT_STATE_DIR)
+
+
+def _flush_inline(value):
+    lowered = (value or "auto").lower()
+    if lowered in _TRUTHY or lowered == "always":
+        return "always"
+    if lowered in _FALSY or lowered == "never":
+        return "never"
+    return "auto"
 
 
 def _number_text(value):

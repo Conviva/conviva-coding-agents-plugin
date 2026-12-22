@@ -13,20 +13,25 @@ tool use.
 
 import os
 import subprocess
+import time
 
 #: Git on a cold cache over a network filesystem is slow, and this runs on the
 #: critical path of a hook. Better to lose the attribute than add a second.
+#: Shared by all the commands: each on its own limit could add up to ten.
 TIMEOUT_SECONDS = 2.0
 
 
-def _run(args, cwd):
+def _run(args, cwd, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
     try:
         completed = subprocess.run(
             args,
             cwd=cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=TIMEOUT_SECONDS,
+            timeout=remaining,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -62,28 +67,29 @@ def collect(cwd=None):
     if not os.path.isdir(cwd):
         return {}
 
-    root = _run(["git", "rev-parse", "--show-toplevel"], cwd)
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    root = _run(["git", "rev-parse", "--show-toplevel"], cwd, deadline)
     if not root:
         return {}
 
     info = {"root": root, "name": os.path.basename(root)}
 
-    branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd)
+    branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd, deadline)
     # Detached HEAD reports the literal "HEAD", which is not a branch name.
     if branch and branch != "HEAD":
         info["branch"] = branch
 
-    revision = _run(["git", "rev-parse", "HEAD"], cwd)
+    revision = _run(["git", "rev-parse", "HEAD"], cwd, deadline)
     if revision:
         info["revision"] = revision
 
-    remote = _strip_credentials(_run(["git", "remote", "get-url", "origin"], cwd))
+    remote = _strip_credentials(_run(["git", "remote", "get-url", "origin"], cwd, deadline))
     if remote:
         info["remote"] = remote
 
     # Whether the tree was already dirty when the session began is the piece of
     # context that makes "the agent changed these files" interpretable.
-    status = _run(["git", "status", "--porcelain"], cwd)
+    status = _run(["git", "status", "--porcelain"], cwd, deadline)
     if status is not None:
         info["dirty"] = bool(status)
 

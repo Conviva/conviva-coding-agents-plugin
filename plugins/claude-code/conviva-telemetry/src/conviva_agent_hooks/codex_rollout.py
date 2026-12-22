@@ -42,6 +42,7 @@ Everything here is defensive: an unreadable or restructured log yields
 """
 
 import glob
+import hashlib
 import json
 import os
 import re
@@ -197,6 +198,147 @@ def turn_usage(path, turn_id, max_bytes=_MAX_TAIL_BYTES):
     }
 
 
+#: How far back a finished tool's own record is looked for. It is written as
+#: the tool ends, so it is close to the end of the file.
+_RESULT_TAIL_BYTES = 2 * 1024 * 1024
+
+
+def _duration_ms(value):
+    if not isinstance(value, dict):
+        return None
+    secs, nanos = value.get("secs"), value.get("nanos")
+    if not isinstance(secs, (int, float)) or not isinstance(nanos, (int, float)):
+        return None
+    return secs * 1000 + nanos / 1_000_000
+
+
+def command_key(command):
+    """A digest to recognise a command by, without keeping the command.
+
+    It can hold credentials, and a call waiting for its result sits in the
+    state file, which is written with content capture off too.
+    """
+    if command is None:
+        return None
+    if isinstance(command, (list, tuple)):
+        command = " ".join(str(part) for part in command)
+    return hashlib.sha256(str(command).encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def _runs(item, wanted):
+    """Whether a ``CommandExecution`` item ran the command with key ``wanted``.
+
+    The item has the full argv (``["zsh", "-lc", "make"]``), the hook usually
+    only the command line.
+    """
+    argv = item.get("command")
+    if isinstance(argv, str):
+        return command_key(argv) == wanted
+    if not isinstance(argv, list) or not argv:
+        return False
+    return wanted in (command_key(argv[-1]), command_key(argv))
+
+
+def tool_result(path, turn_id, tool_use_id=None, command=None, started_nanos=None,
+                max_bytes=_RESULT_TAIL_BYTES):
+    """What the rollout recorded about one finished tool call, or ``None``.
+
+    MCP items carry the hook's call id. Command items have an id of their own
+    (``exec-…``), so they are matched by command, taking the one that started
+    closest to the hook's own start; identical commands stay apart that way.
+    ``command`` is its :func:`command_key`.
+
+    Returns ``{"output", "stderr", "exit_code", "duration_ms"}``. Output that
+    Codex streamed while the command kept running is only in
+    ``aggregated_output``: ``stdout`` is empty then.
+    """
+    if not path or not turn_id or not os.path.isfile(path):
+        return None
+    needle = turn_id.encode("utf-8")
+    best, best_gap = None, None
+    for line in tail_lines(path, max_bytes=max_bytes):
+        if needle not in line:
+            continue
+        if b'"task_started"' in line:
+            break
+        if b'"item_completed"' not in line:
+            continue
+        entry = _as_json(line)
+        payload = entry.get("payload") if entry else None
+        item = payload.get("item") if isinstance(payload, dict) else None
+        if not isinstance(item, dict) or payload.get("turn_id") != turn_id:
+            continue
+        if tool_use_id and item.get("id") == tool_use_id:
+            best = item
+            break
+        if command is None or item.get("type") != "CommandExecution" or not _runs(item, command):
+            continue
+        began = payload.get("started_at_ms")
+        if not isinstance(began, (int, float)) or not started_nanos:
+            gap = 0
+        else:
+            gap = abs(began - started_nanos / 1_000_000)
+            if began < started_nanos / 1_000_000 - 1000:
+                continue  # an earlier run of the same command
+        if best is None or gap < best_gap:
+            best, best_gap = item, gap
+    if best is None:
+        return None
+    exit_code = best.get("exit_code")
+    result = best.get("result") if best.get("type") == "McpToolCall" else None
+    return {
+        "output": best.get("stdout") or best.get("aggregated_output") or result,
+        "stderr": best.get("stderr") or None,
+        "exit_code": exit_code if isinstance(exit_code, int) else None,
+        "duration_ms": _duration_ms(best.get("duration")),
+    }
+
+
+_OPENS_REQUEST = ("function_call_output", "custom_tool_call_output", "task_started",
+                  "user_message")
+
+
+def turn_requests(path, turn_id, max_bytes=_MAX_TAIL_BYTES):
+    """Every model response of a turn, oldest first (item 17).
+
+    ``[{"key", "model", "usage", "end", "start", "tool_call_ids"}]``. A
+    response's items are written before its usage record; what precedes them is
+    what the model was answering.
+    """
+    from .transcript import _timestamp_nanos
+
+    if not path or not turn_id or not os.path.isfile(path):
+        return []
+    found, current, model = [], None, None
+    for line in tail_lines(path, max_bytes=max_bytes):
+        if current is None and turn_id.encode("utf-8") not in line:
+            continue
+        entry = _as_json(line)
+        payload = entry.get("payload") if entry else None
+        if not isinstance(payload, dict):
+            continue
+        kind, what = entry.get("type"), payload.get("type")
+        stamp = _timestamp_nanos(entry.get("timestamp"))
+        if kind == "token_usage_record" and payload.get("turn_id") == turn_id:
+            usage = normalize_usage(payload.get("usage"))
+            current = {"key": payload.get("response_id") or "line-%s" % stamp, "model": None,
+                       "usage": usage, "end": stamp, "start": None, "tool_call_ids": []}
+            if usage:
+                found.append(current)
+        elif kind == "turn_context" and payload.get("turn_id") == turn_id:
+            model = payload.get("model")
+        elif current is not None and what in ("function_call", "custom_tool_call"):
+            if current["start"] is None and payload.get("call_id"):
+                current["tool_call_ids"].insert(0, payload["call_id"])
+        elif current is not None and current["start"] is None and what in _OPENS_REQUEST:
+            current["start"] = stamp
+        if what == "task_started" and payload.get("turn_id") == turn_id:
+            break
+    for request in found:
+        request["model"] = model if isinstance(model, str) else None
+    return found[::-1]
+
+
 def subtract(usage, already):
     """``usage`` minus what was already reported for the same turn.
 
@@ -347,6 +489,51 @@ def subagent_rollouts(parent_path, session_id, cache=None):
 
     children = [(path, cache[name]) for _, name, path in candidates if cache.get(name)]
     return children, cache
+
+
+#: How far into a subagent's rollout its task is looked for.
+_TASK_MAX_BYTES = 4 * 1024 * 1024
+
+
+def subagent_task(path):
+    """The task a subagent thread was given, from the top of its own rollout.
+
+    The spawning call's arguments can be encrypted, but the thread's first user
+    message is what the subagent actually read (action item 26). A forked
+    thread starts with a copy of its parent's history; the entries before
+    ``subagent_history_start_ordinal`` are skipped, or the parent's own prompt
+    would be reported as the task.
+    """
+    meta = read_meta(path) if path else None
+    if not meta or not meta.get("parent_thread_id"):
+        return None
+    own_from = meta.get("subagent_history_start_ordinal")
+    own_from = own_from if isinstance(own_from, int) else 0
+    read = 0
+    try:
+        with open(path, "rb") as handle:
+            for number, line in enumerate(handle):
+                read += len(line)
+                if read > _TASK_MAX_BYTES:
+                    return None
+                if number < own_from or b'"UserMessage"' not in line:
+                    continue
+                entry = _as_json(line)
+                payload = entry.get("payload") if entry else None
+                item = payload.get("item") if isinstance(payload, dict) else None
+                if not isinstance(item, dict) or item.get("type") != "UserMessage":
+                    continue
+                content = item.get("content")
+                if isinstance(content, str):
+                    return content or None
+                text = "\n".join(
+                    block["text"] for block in content or ()
+                    if isinstance(block, dict) and isinstance(block.get("text"), str)
+                )
+                return text or None
+    except (OSError, TypeError):
+        pass
+    return None
 
 
 def subagent_turn_usage(path, session_id, root_turn_id, max_bytes=_MAX_TAIL_BYTES):

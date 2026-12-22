@@ -11,17 +11,13 @@ through :func:`update`, which holds an exclusive ``flock`` for the whole
 read-modify-write and then replaces the file atomically.
 """
 
-import errno
 import json
 import os
 import re
 import tempfile
 import time
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None
+from . import locks
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._\-]")
 
@@ -81,8 +77,44 @@ def read_path(path):
     return _read_unlocked(path)
 
 
-def path_for(config, session_key: str) -> str:
-    return os.path.join(config.sessions_dir, safe_name(session_key) + ".json")
+def file_stem(session_key: str, agent=None) -> str:
+    """Filename stem for one agent's view of a session.
+
+    The session id alone is not enough. Cursor also runs the hooks in
+    ``~/.claude/settings.json``, so the Cursor and Claude Code adapters both see
+    the same session id; sharing a file, each closed the other's turns and
+    consumed the other's open tools.
+    """
+    stem = safe_name(session_key)
+    return "%s--%s" % (safe_name(agent), stem) if agent else stem
+
+
+def path_for(config, session_key: str, agent=None) -> str:
+    """Where a session's state lives. Without ``agent``, the pre-1.5.1 name."""
+    return os.path.join(config.sessions_dir, file_stem(session_key, agent) + ".json")
+
+
+def adopt_legacy(config, session_key: str, agent):
+    """Take over a session's pre-1.5.1 state file, if it is this agent's.
+
+    Keeps a session in flight across the upgrade from losing its open turn and
+    tools. A file another agent owns is left for that agent.
+    """
+    legacy = path_for(config, session_key)
+    if not agent or not os.path.exists(legacy):
+        return
+    target = path_for(config, session_key, agent)
+    lock = _lock(legacy)
+    try:
+        if os.path.exists(target) or not os.path.exists(legacy):
+            return
+        # No agent recorded: the session had no SessionStart. First come.
+        if _read_unlocked(legacy).get("agent") in (agent, None):
+            os.rename(legacy, target)
+    except OSError:
+        pass
+    finally:
+        _unlock(lock)
 
 
 def _read_unlocked(path):
@@ -100,9 +132,9 @@ def _read_unlocked(path):
     return base
 
 
-def read(config, session_key: str):
+def read(config, session_key: str, agent=None):
     """Read state without locking. For readers that tolerate a stale view."""
-    return _read_unlocked(path_for(config, session_key))
+    return _read_unlocked(path_for(config, session_key, agent))
 
 
 def _atomic_write(path, data):
@@ -121,7 +153,15 @@ def _atomic_write(path, data):
         raise
 
 
-def update(config, session_key: str, mutate, write_if_none=True):
+def _lock(path):
+    """Exclusive lock on ``path``'s lock file, or ``None`` if unavailable."""
+    return locks.acquire(path + ".lock")
+
+
+_unlock = locks.release
+
+
+def update(config, session_key: str, mutate, write_if_none=True, agent=None):
     """Apply ``mutate(state)`` under an exclusive lock and persist the result.
 
     ``mutate`` may return a value; it is passed back to the caller alongside the
@@ -133,47 +173,39 @@ def update(config, session_key: str, mutate, write_if_none=True):
     sweep depends on that: rewriting every file it inspects would stop any of
     them ever looking idle.
     """
-    path = path_for(config, session_key)
+    path = path_for(config, session_key, agent)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    lock_path = path + ".lock"
-
-    lock = None
-    if fcntl is not None:
-        try:
-            lock = open(lock_path, "a+")
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        except OSError:
-            # An unlockable state dir is not worth failing a hook over; fall
-            # back to unsynchronized access and accept the rare lost update.
-            if lock is not None:
-                lock.close()
-            lock = None
+    lock = _lock(path)
     try:
         state = _read_unlocked(path)
         result = mutate(state)
         if result is None and not write_if_none:
             return state, None
         state["session_key"] = session_key
+        if agent:
+            # Here rather than only at SessionStart, which not every session
+            # has: recovery names the agent from this.
+            state["agent"] = agent
         state["updated_unix"] = int(time.time())
         _atomic_write(path, state)
         return state, result
     finally:
-        if lock is not None:
-            try:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-            finally:
-                lock.close()
+        _unlock(lock)
 
 
-def discard(config, session_key: str):
+def discard(config, session_key: str, agent=None):
     """Remove a finished session's state and its lock file."""
-    path = path_for(config, session_key)
-    for candidate in (path, path + ".lock"):
-        try:
-            os.unlink(candidate)
-        except OSError as exc:
-            if exc.errno != errno.ENOENT:
+    path = path_for(config, session_key, agent)
+    # Under the lock, so it never lands in the middle of another hook's update.
+    lock = _lock(path)
+    try:
+        for candidate in (path, path + ".lock"):
+            try:
+                os.unlink(candidate)
+            except OSError:
                 pass
+    finally:
+        _unlock(lock)
 
 
 def prune(config, older_than=STALE_AFTER_SECONDS):

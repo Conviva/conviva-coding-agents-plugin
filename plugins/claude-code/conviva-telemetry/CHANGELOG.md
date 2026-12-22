@@ -1,5 +1,93 @@
 # Changelog
 
+## 1.6.0
+
+### What changes in your data
+
+- **Claude Code tool and denial counts drop.** Every approved permission prompt
+  also produced a second tool span named `unknown` with
+  `permission.decision=denied`. It no longer does. Approved calls now carry
+  `permission.decision=approved`.
+- **`agent.name` is the application the hooks ran in.** Claude Code hooks run
+  by Cursor now say `cursor`, and also carry `agent.host.name=cursor`. To tell
+  them from Cursor's own, use the new `agent.hook.adapter`.
+  `agentNameFromHost: false` keeps the old value.
+- **A refusal is always `denied`.** Claude Code's auto-mode refusals said
+  `deny`. The classifier's own word is in `permission.classifier_verdict`.
+- **Truncated tool input and output stays valid JSON.** Long values inside it
+  are shortened, and the full length is in `<attribute>.original_length`.
+- **JSON sent as text is redacted like JSON.** The value of a key such as
+  `password` or `token` is now removed there too, not only in structured input.
+- **Turns that never got a stop are sent when the session ends**, with
+  `end_time.inferred` and no termination reason. They used to be lost.
+- **Subagents run longer and sit elsewhere.** A subagent ends at its last
+  activity, not at the hook that noticed, and its span hangs off the tool call
+  that launched it where the agent names that call.
+
+### Data that was wrong or missing
+
+**Cursor sessions are no longer mixed with Claude Code's.** Cursor also runs
+the hooks in `~/.claude/settings.json`, and both adapters shared one state
+file: turns were closed as `user_cancelled` and sent again without their
+prompt. Each adapter now keeps its own. Both copies are still sent. Span ids are unchanged. Going back to 1.5.0 loses the
+start times of whatever is open at that moment.
+
+**Cursor shell commands close**, identical commands included, and Cursor
+prompts are sent as they arrive in a `user_prompt` span.
+
+**What the person asked stays on the turn.** Input a running turn receives
+later is in `turn.later_inputs`. `message.source` says what started a Claude
+Code turn: a person, a finished background task, a schedule.
+
+**Subagents.** Everything done inside one carries `subagent.id`. Claude Code
+now runs them in the background: their work stays with the turn that launched
+them, and the end of that turn no longer closes them. Cursor subagents close
+with their type and duration. Their last message is in `subagent.output`.
+
+**Codex commands** have their output, exit code and duration, read from the
+rollout. Waiting for permission is a `permission_wait` span of its own.
+
+**Calls without an id** (Gemini CLI, some Cursor events) get one span each.
+
+### Nothing lost on the machine
+
+- Two races fixed: ending a session could let two hooks write its state at
+  once, and a span written while the flusher took its file was lost.
+- Each event is kept in a journal until it is dealt with, so one that hits a
+  bug, a time limit or a missing Python is played back later. The journal holds
+  the raw event, **before redaction**, readable only by you, usually for
+  milliseconds and at most seven days. It is off when content capture is off,
+  or with `journal: false`.
+- A hook stops itself before the agent kills it.
+- The queue holds 256 MB (`spoolMaxMb`) and drops the oldest spans first.
+- Hooks send before returning in CI and Claude Code on the web, and at the end
+  of a session in a container or where background flushers never run
+  (`flushInline`).
+- Turn and session spans carry `session.events_received` and
+  `session.spans_emitted`, to compare with what was stored. They start again
+  when a session is resumed after it had ended, which also reuses its session
+  span id with a new start time.
+
+### Installs
+
+- [MDM_ROLLOUT.md](MDM_ROLLOUT.md) and `mdm-install.sh`: rolling out with a
+  device manager, which runs scripts as root.
+- Running `install.sh` from an installed copy no longer deletes that copy.
+- Installing a newer version for one agent no longer breaks the others, whose
+  hooks pointed at files the per-agent installer does not carry.
+- `doctor` and the installer warn when a plugin and the shell installer are
+  both active for an agent, which records everything twice.
+- `doctor` shows the last export error by kind (`tls_untrusted`, `proxy`,
+  `dns`, ...) and events waiting. The heartbeat adds those, hook timings and
+  events the plugin does not know.
+- `doctor` and the heartbeat say `disabled` when the agent's own settings stop it
+  running hooks (Gemini CLI `hooksConfig`, Claude Code `disableAllHooks`).
+- Hooks find Python in the usual places when an application started from the
+  Dock has a short `PATH`.
+- `update` installs a newer release from `updateUrl`; `autoUpdate` does so
+  daily. Both are off until configured.
+- `llmRequestSpans` adds a span per model request. Off by default.
+
 ## 1.5.0
 
 **Hooks that go missing are put back.** A dotfile sync, a reset or an upgrade

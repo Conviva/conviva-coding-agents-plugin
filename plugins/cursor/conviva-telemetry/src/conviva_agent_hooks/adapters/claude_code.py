@@ -18,8 +18,8 @@ Events are matched by name; the ones this file does not implement (``Setup``,
 """
 
 from .. import semconv, transcript
-from ..recorder import now_nanos
-from .base import Adapter, text_of
+
+from .base import Adapter, input_digest, text_of
 
 
 class ClaudeCodeAdapter(Adapter):
@@ -36,15 +36,7 @@ class ClaudeCodeAdapter(Adapter):
 
     def _turn_key(self, payload, recorder):
         """``prompt_id`` when present; otherwise the turn currently open."""
-        prompt_id = _prompt_id(payload)
-        if prompt_id:
-            return prompt_id
-        open_key = recorder.recall("turn_key") or recorder.open_turn()[0]
-        if open_key:
-            return open_key
-        # A Stop whose prompt was never seen. A fixed fallback such as
-        # "turn-1" would give every such turn the same trace and span ids.
-        return "turn-unmatched-%x" % now_nanos()
+        return _prompt_id(payload) or self.open_turn_key(recorder)
 
     def _new_turn_key(self, payload, recorder):
         """Key for the turn a prompt starts, unique even without ``prompt_id``.
@@ -52,11 +44,7 @@ class ClaudeCodeAdapter(Adapter):
         Falling back to the open turn here would fold a new prompt into the
         interrupted turn before it.
         """
-        prompt_id = _prompt_id(payload)
-        if prompt_id:
-            return prompt_id
-        _, started = recorder.open_turn()
-        return "turn-%d-%x" % (started + 1, now_nanos())
+        return _prompt_id(payload) or self.new_turn_key(recorder)
 
     def _base_attributes(self, payload):
         attributes = {}
@@ -65,6 +53,16 @@ class ClaudeCodeAdapter(Adapter):
         effort = payload.get("effort")
         if isinstance(effort, dict) and effort.get("level"):
             attributes["effort"] = effort["level"]
+        agent_id = payload.get("agent_id")
+        if isinstance(agent_id, str) and agent_id:
+            # Sent on every event inside a subagent, and only there.
+            meta = transcript.subagent_meta(
+                transcript_path=payload.get("transcript_path"), agent_id=agent_id
+            )
+            attributes[semconv.SUBAGENT_ID] = agent_id
+            attributes[semconv.SUBAGENT_TYPE] = payload.get("agent_type")
+            # Nested subagents say how deep they are; anything here is at least 1.
+            attributes[semconv.AGENT_DEPTH] = meta["depth"] or 1
         return attributes
 
     def _backfill_usage(
@@ -75,8 +73,9 @@ class ClaudeCodeAdapter(Adapter):
         if not path:
             return None
         checkpoint = recorder.recall("transcript_uuid")
+        requests = [] if recorder.config.llm_request_spans else None
         found = transcript.usage_since(
-            path, after_uuid=checkpoint, skip_newest_prompt=skip_newest_prompt
+            path, after_uuid=checkpoint, skip_newest_prompt=skip_newest_prompt, requests=requests
         )
         if not found:
             return None
@@ -100,6 +99,8 @@ class ClaudeCodeAdapter(Adapter):
             attributes=attributes,
             at_nanos=at_nanos,
         )
+        if requests:
+            recorder.llm_requests(requests[::-1])
         return found
 
     def _close_interrupted_turn(self, payload, recorder, turn_key, signal):
@@ -126,6 +127,7 @@ class ClaudeCodeAdapter(Adapter):
         # the turn.
         self._close_refused_tools(payload, recorder, turn_key, include_unanswered=False)
         attributes = self._base_attributes(payload)
+        attributes.update(_message_source(payload, turn_key))
         attributes[semconv.TURN_CANCEL_SIGNAL] = (
             "transcript_marker" if found and found.get("interrupted") else signal
         )
@@ -147,6 +149,11 @@ class ClaudeCodeAdapter(Adapter):
             {key: found["at"] for key, found in results.items() if found["rejected"]},
             signal="transcript",
         )
+        # Any other result means it was allowed to run, so a turn stopped later
+        # did not refuse it.
+        recorder.permission_approved(
+            [key for key, found in results.items() if not found["rejected"]]
+        )
         if include_unanswered:
             # Still waiting for approval when the turn finished, and nothing
             # came back: the prompt was dismissed.
@@ -165,6 +172,12 @@ class ClaudeCodeAdapter(Adapter):
         attributes = self._base_attributes(payload)
         if payload.get("model"):
             attributes[semconv.LLM_MODEL] = payload["model"]
+        source = payload.get("source")
+        if source == "resume":
+            attributes[semconv.SESSION_RESUMED] = True
+        elif source == "fork":
+            attributes[semconv.SESSION_PARENT_ID] = self._forked_from(payload)
+            recorder.remember("fork_unlinked", not attributes[semconv.SESSION_PARENT_ID])
         recorder.session_start(
             attributes=attributes,
             cwd=payload.get("cwd"),
@@ -206,13 +219,25 @@ class ClaudeCodeAdapter(Adapter):
             turn_key, attributes=self._base_attributes(payload), prompt=prompt
         )
 
+    @staticmethod
+    def _forked_from(payload):
+        return transcript.forked_from(payload.get("transcript_path"), payload.get("session_id"))
+
     def on_stop(self, payload, recorder):
+        if recorder.recall("fork_unlinked"):
+            # At SessionStart the fork's transcript may not have been written.
+            parent = self._forked_from(payload)
+            if parent:
+                recorder.link_session(parent)
+            recorder.remember("fork_unlinked", None)
         turn_key = self._turn_key(payload, recorder)
         self._close_refused_tools(payload, recorder, turn_key)
         self._backfill_usage(payload, recorder, turn_key)
+        attributes = self._base_attributes(payload)
+        attributes.update(_message_source(payload, turn_key))
         recorder.turn_end(
             turn_key,
-            attributes=self._base_attributes(payload),
+            attributes=attributes,
             completion=payload.get("last_assistant_message"),
             termination=semconv.TerminationReason.NATURAL,
         )
@@ -221,6 +246,7 @@ class ClaudeCodeAdapter(Adapter):
     def on_stop_failure(self, payload, recorder):
         turn_key = self._turn_key(payload, recorder)
         attributes = self._base_attributes(payload)
+        attributes.update(_message_source(payload, turn_key))
         attributes["error.type"] = payload.get("error_type")
         attributes["error.message"] = payload.get("error_message")
         # The error taxonomy is Claude Code's; map the two that have a
@@ -238,34 +264,56 @@ class ClaudeCodeAdapter(Adapter):
         attributes = self._base_attributes(payload)
         attributes.update(_tool_detail(payload))
         recorder.tool_start(
-            _tool_key(payload),
+            _tool_key(payload, recorder),
             payload.get("tool_name") or "unknown",
             attributes=attributes,
             tool_input=payload.get("tool_input"),
+            match_key=_match_key(payload),
+            repeatable=not payload.get("tool_use_id"),
         )
 
     def on_permission_request(self, payload, recorder):
-        recorder.permission_requested(_tool_key(payload))
+        """Note that a tool is waiting for the user.
+
+        This event carries no ``tool_use_id``. Filed under the tool's name, the
+        wait matched no call, and every approved prompt was later reported as
+        a refused tool called "unknown". A wait that fits no open call is
+        dropped: a missing wait is better than a refusal that never happened.
+        """
+        tool_key = payload.get("tool_use_id") or recorder.waiting_tool(
+            payload.get("tool_name") or "unknown", _match_key(payload)
+        )
+        if tool_key:
+            recorder.permission_requested(tool_key)
 
     def on_permission_denied(self, payload, recorder):
         attributes = self._base_attributes(payload)
-        attributes[semconv.PERMISSION_DECISION] = payload.get("classifier_verdict") or "deny"
+        # One spelling for every refusal; the classifier's own word is kept.
+        attributes[semconv.PERMISSION_DECISION] = "denied"
+        attributes["permission.classifier_verdict"] = payload.get("classifier_verdict")
+        recorder.text_attribute(attributes, "permission.reason", payload.get("reason"))
         recorder.tool_end(
-            _tool_key(payload),
+            _tool_key(payload, recorder),
             tool_name=payload.get("tool_name"),
             attributes=attributes,
             ok=False,
             failure_type="permission_denied",
             error="denied by permission classifier",
+            repeatable=not payload.get("tool_use_id"),
         )
 
     def on_post_tool_use(self, payload, recorder):
+        response = payload.get("tool_response")
+        if isinstance(response, dict) and response.get("isAsync") and response.get("agentId"):
+            recorder.subagent_background(str(response["agentId"]))
         recorder.tool_end(
-            _tool_key(payload),
+            _tool_key(payload, recorder),
             tool_name=payload.get("tool_name"),
             attributes=self._base_attributes(payload),
             tool_output=payload.get("tool_response"),
             ok=True,
+            reported_ms=payload.get("duration_ms"),
+            repeatable=not payload.get("tool_use_id"),
         )
 
     def on_post_tool_use_failure(self, payload, recorder):
@@ -276,13 +324,15 @@ class ClaudeCodeAdapter(Adapter):
         if refused:
             attributes[semconv.PERMISSION_DECISION] = "denied"
         recorder.tool_end(
-            _tool_key(payload),
+            _tool_key(payload, recorder),
             tool_name=payload.get("tool_name"),
             attributes=attributes,
             tool_output=response,
             ok=False,
             error=error,
             failure_type="permission_denied" if refused else "error",
+            reported_ms=payload.get("duration_ms"),
+            repeatable=not payload.get("tool_use_id"),
         )
 
     # --- subagents -----------------------------------------------------------
@@ -297,9 +347,19 @@ class ClaudeCodeAdapter(Adapter):
     def on_subagent_stop(self, payload, recorder):
         agent_key = payload.get("agent_id") or payload.get("agent_type") or "subagent"
         attributes = self._base_attributes(payload)
+        own = payload.get("agent_transcript_path")
+        meta = transcript.subagent_meta(own, payload.get("transcript_path"), payload.get("agent_id"))
         self._backfill_subagent_usage(payload, recorder, agent_key)
         recorder.subagent_end(
-            agent_key, attributes=attributes, status="completed", ok=True
+            agent_key,
+            attributes=attributes,
+            status="completed",
+            ok=True,
+            subagent_type=payload.get("agent_type"),
+            # The call that spawned it, which only this file names (item 20).
+            parent_tool_key=meta["tool_use_id"],
+            ended_nanos=transcript.last_entry_nanos(own),
+            output=payload.get("last_assistant_message"),
         )
 
     def _backfill_subagent_usage(self, payload, recorder, agent_key):
@@ -319,6 +379,7 @@ class ClaudeCodeAdapter(Adapter):
             return
         progress_key = "subagent_usage/" + agent_key
         progress = recorder.recall(progress_key) or {}
+        requests = [] if recorder.config.llm_request_spans else None
         found = transcript.subagent_usage(
             path,
             after_uuid=progress.get("uuid"),
@@ -328,6 +389,7 @@ class ClaudeCodeAdapter(Adapter):
             # Responses already reported by an earlier stop of this agent. The
             # uuid bound alone fails when lines carry no uuid.
             skip_keys=progress.get("keys") or (),
+            requests=requests,
         )
         if not found:
             return
@@ -344,6 +406,13 @@ class ClaudeCodeAdapter(Adapter):
             "usage.source": "subagent_transcript",
             "llm.calls": found["calls"],
         }
+        identity = {
+            key: value for key, value in self._base_attributes(payload).items()
+            if key in (semconv.SUBAGENT_ID, semconv.SUBAGENT_TYPE, semconv.AGENT_DEPTH)
+        }
+        attributes.update(identity)
+        if requests:
+            recorder.llm_requests(requests[::-1], identity)
         if found.get("truncated"):
             attributes["usage.truncated"] = True
         call_key = "subagent/" + agent_key
@@ -393,9 +462,34 @@ def _prompt_id(payload):
     return None
 
 
-def _tool_key(payload):
-    """Claude Code always supplies ``tool_use_id`` on tool events."""
-    return payload.get("tool_use_id") or (payload.get("tool_name") or "tool")
+def _message_source(payload, turn_key):
+    """Who the turn's prompt came from (action item 11).
+
+    Read when the turn ends: at ``UserPromptSubmit`` the prompt may not be in
+    the transcript yet. Turn keys made up for a missing ``prompt_id`` match
+    nothing there, which leaves the attribute off.
+    """
+    found = transcript.prompt_origin(payload.get("transcript_path"), turn_key)
+    if not found:
+        return {}
+    return {
+        semconv.MESSAGE_SOURCE: found["source"],
+        semconv.MESSAGE_PROMPT_SOURCE: found["prompt_source"],
+    }
+
+
+def _tool_key(payload, recorder):
+    """``tool_use_id``, which Claude Code always supplies on tool events.
+
+    Were it missing, the turn keeps the same tool in two turns apart (item 4).
+    """
+    return payload.get("tool_use_id") or "%s@%s" % (
+        payload.get("tool_name") or "tool", _prompt_id(payload) or recorder.open_turn()[0]
+    )
+
+
+def _match_key(payload):
+    return input_digest(payload.get("tool_name"), payload.get("tool_input"))
 
 
 def _tool_detail(payload):

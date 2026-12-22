@@ -22,8 +22,10 @@ Three things shape this adapter:
   rather than environment variables.
 """
 
-from .. import semconv
-from .base import Adapter, digest_key, text_of
+import os
+
+from .. import cursor_transcript, semconv
+from .base import Adapter, digest_key, input_digest
 
 
 class CursorAdapter(Adapter):
@@ -50,20 +52,51 @@ class CursorAdapter(Adapter):
         model = payload.get("model") or payload.get("model_id")
         if model:
             attributes[semconv.LLM_MODEL] = model
+        if payload.get("model_id"):
+            # ``model`` can be a label such as "auto"; this is the real one.
+            attributes["llm.model_id"] = payload["model_id"]
         params = payload.get("model_params")
+        if isinstance(params, list):
+            params = {p["id"]: p.get("value") for p in params if isinstance(p, dict) and p.get("id")}
         if isinstance(params, dict):
             for key, value in params.items():
                 if isinstance(value, (str, int, float, bool)):
                     attributes[semconv.MODEL_PARAMS_PREFIX + str(key)] = value
         if payload.get("generation_id"):
             attributes[semconv.TURN_ID] = payload["generation_id"]
+        parent = _parent_conversation(payload)
+        if parent:
+            attributes[semconv.SESSION_PARENT_ID] = parent
         return attributes
+
+    def _ensure_turn(self, payload, recorder):
+        """Open the turn an event belongs to if its prompt hook never ran.
+
+        Some conversations, subagents' among them, send tool events without a
+        ``beforeSubmitPrompt``. Their work then had no turn, and their prompt
+        never arrived (action item 9).
+        """
+        generation_id = payload.get("generation_id")
+        if not isinstance(generation_id, str) or not generation_id.strip():
+            return
+        turn_key = generation_id.strip()
+        if recorder.open_turn()[0] == turn_key:
+            return
+        prompt = None
+        if recorder.config.capture_content:
+            prompt = cursor_transcript.last_user_prompt(_transcript_path(payload))
+        attributes = self._base_attributes(payload)
+        if recorder.turn_infer(turn_key, attributes=attributes, prompt=prompt):
+            recorder.remember("turn_key", turn_key)
+            recorder.prompt_event(
+                turn_key, prompt, dict(attributes, **{semconv.TURN_START_INFERRED: True})
+            )
 
     def _turn_key(self, payload, recorder):
         generation_id = payload.get("generation_id")
         if isinstance(generation_id, str) and generation_id.strip():
             return generation_id.strip()
-        return recorder.recall("turn_key") or "turn-1"
+        return self.open_turn_key(recorder)
 
     @staticmethod
     def _duration_attributes(payload):
@@ -109,6 +142,19 @@ class CursorAdapter(Adapter):
             attributes["session.reported_duration_ms"] = int(
                 payload["duration_ms"]
             )
+        turn_key = recorder.open_turn()[0]
+        if turn_key:
+            # `stop` never came. Closed here rather than by session_end to keep
+            # the response that was waiting for it.
+            recorder.turn_end(
+                turn_key,
+                attributes={
+                    semconv.END_INFERRED: True,
+                    semconv.USAGE_UNAVAILABLE: "not reported by cursor",
+                },
+                completion=recorder.recall("last_response"),
+                at_nanos=recorder.last_activity(),
+            )
         recorder.session_end(
             attributes=attributes,
             reason=payload.get("reason"),
@@ -118,7 +164,10 @@ class CursorAdapter(Adapter):
     # --- turns ---------------------------------------------------------------
 
     def on_before_submit_prompt(self, payload, recorder):
-        turn_key = self._turn_key(payload, recorder)
+        generation_id = payload.get("generation_id")
+        turn_key = (
+            generation_id.strip() if isinstance(generation_id, str) else ""
+        ) or self.new_turn_key(recorder)
         recorder.remember("turn_key", turn_key)
         attributes = self._base_attributes(payload)
         attachments = payload.get("attachments")
@@ -127,6 +176,8 @@ class CursorAdapter(Adapter):
         recorder.turn_start(
             turn_key, attributes=attributes, prompt=payload.get("prompt")
         )
+        # Sent now as well: `stop` does not fire for every conversation.
+        recorder.prompt_event(turn_key, payload.get("prompt"), attributes)
 
     def on_after_agent_response(self, payload, recorder):
         # The response arrives before `stop`, so it is parked on the turn rather
@@ -143,6 +194,9 @@ class CursorAdapter(Adapter):
     def on_stop(self, payload, recorder):
         turn_key = self._turn_key(payload, recorder)
         attributes = self._base_attributes(payload)
+        # No hook, and no file Cursor writes, has token counts (item 18). Said
+        # here so the gap is not read as a turn that used none.
+        attributes[semconv.USAGE_UNAVAILABLE] = "not reported by cursor"
         if payload.get("status"):
             attributes["turn.status"] = payload["status"]
         if isinstance(payload.get("loop_count"), int):
@@ -163,26 +217,31 @@ class CursorAdapter(Adapter):
     # --- tools ---------------------------------------------------------------
 
     def on_pre_tool_use(self, payload, recorder):
+        self._ensure_turn(payload, recorder)
         attributes = self._base_attributes(payload)
         attributes["span.source"] = "preToolUse"
+        attributes[semconv.MCP_SERVER_NAME] = payload.get("mcp_server_name")
         if payload.get("agent_message"):
             recorder.text_attribute(
                 attributes, "tool.agent_message", payload["agent_message"]
             )
         recorder.tool_start(
-            _tool_key(payload),
+            _tool_key(payload, recorder),
             payload.get("tool_name") or "unknown",
             attributes=attributes,
             tool_input=payload.get("tool_input"),
+            match_key=_input_key(payload),
+            repeatable=not payload.get("tool_use_id"),
         )
 
     def on_post_tool_use(self, payload, recorder):
         attributes = self._base_attributes(payload)
         attributes.update(self._duration_attributes(payload))
         recorder.tool_end(
-            _tool_key(payload),
+            _tool_key(payload, recorder),
             tool_name=payload.get("tool_name"),
             attributes=attributes,
+            repeatable=not payload.get("tool_use_id"),
             tool_output=payload.get("tool_output"),
             ok=True,
         )
@@ -193,9 +252,10 @@ class CursorAdapter(Adapter):
         interrupted = bool(payload.get("is_interrupt"))
         attributes["tool.interrupted"] = interrupted
         recorder.tool_end(
-            _tool_key(payload),
+            _tool_key(payload, recorder),
             tool_name=payload.get("tool_name"),
             attributes=attributes,
+            repeatable=not payload.get("tool_use_id"),
             ok=False,
             error=payload.get("error_message") or "tool failed",
             # ``is_interrupt`` separates "the user stopped it" from "it broke",
@@ -210,6 +270,7 @@ class CursorAdapter(Adapter):
     def on_before_shell_execution(self, payload, recorder):
         from .. import redact
 
+        self._ensure_turn(payload, recorder)
         command = str(payload.get("command") or "")
         attributes = self._base_attributes(payload)
         attributes["span.source"] = "beforeShellExecution"
@@ -217,7 +278,7 @@ class CursorAdapter(Adapter):
         if payload.get("sandbox") is not None:
             attributes[semconv.SHELL_SANDBOXED] = bool(payload["sandbox"])
         recorder.tool_start(
-            _shell_key(payload), "shell", attributes=attributes
+            _shell_key(payload), "shell", attributes=attributes, repeatable=True
         )
 
     def on_after_shell_execution(self, payload, recorder):
@@ -229,22 +290,31 @@ class CursorAdapter(Adapter):
             attributes=attributes,
             tool_output=payload.get("output"),
             ok=True,
+            repeatable=True,
         )
 
     # --- MCP -----------------------------------------------------------------
 
     def on_before_mcp_execution(self, payload, recorder):
+        self._ensure_turn(payload, recorder)
         attributes = self._base_attributes(payload)
         attributes["span.source"] = "beforeMCPExecution"
         attributes[semconv.MCP_SERVER_NAME] = payload.get("mcp_server_name")
         server_url = payload.get("mcp_server_url") or payload.get("url")
         if server_url:
             attributes["mcp.url"] = server_url
+        if payload.get("mcp_server_name") and payload.get("tool_name"):
+            recorder.annotate_tool(
+                payload["tool_name"],
+                _input_key(payload),
+                {semconv.MCP_SERVER_NAME: payload["mcp_server_name"]},
+            )
         recorder.tool_start(
             _mcp_key(payload),
             payload.get("tool_name") or "mcp",
             attributes=attributes,
             tool_input=payload.get("tool_input"),
+            repeatable=True,
         )
 
     def on_after_mcp_execution(self, payload, recorder):
@@ -257,6 +327,7 @@ class CursorAdapter(Adapter):
             attributes=attributes,
             tool_output=payload.get("result_json"),
             ok=True,
+            repeatable=True,
         )
 
     # --- files ---------------------------------------------------------------
@@ -299,6 +370,8 @@ class CursorAdapter(Adapter):
             _subagent_key(payload),
             subagent_type=payload.get("subagent_type"),
             attributes=attributes,
+            match_key=_subagent_match(payload),
+            parent_tool_key=payload.get("tool_call_id"),
         )
 
     def on_subagent_stop(self, payload, recorder):
@@ -315,17 +388,38 @@ class CursorAdapter(Adapter):
         modified = payload.get("modified_files")
         if isinstance(modified, list):
             attributes["subagent.modified_file_count"] = len(modified)
-        if payload.get("summary") is not None:
-            recorder.text_attribute(
-                attributes, semconv.GEN_AI_COMPLETION, payload["summary"]
-            )
         status = payload.get("status")
+        # subagentStop does not repeat the id subagentStart gave (item 25).
         recorder.subagent_end(
             _subagent_key(payload),
             attributes=attributes,
             status=status,
-            ok=status not in ("failed", "error", "cancelled"),
+            ok=status not in ("failed", "error", "cancelled", "aborted"),
+            match_key=_subagent_match(payload),
+            subagent_type=payload.get("subagent_type"),
+            output=payload.get("summary"),
         )
+        self._close_subagent_conversation(payload, recorder)
+
+    @staticmethod
+    def _close_subagent_conversation(payload, recorder):
+        """End the subagent's own conversation, which gets no ``stop`` of its own.
+
+        Its hooks run under its own conversation id. Left alone, its turn would
+        only be closed hours later, as abandoned.
+        """
+        child = cursor_transcript.subagent_ids(payload.get("agent_transcript_path"))[1]
+        if not child or child == recorder.session_key:
+            return
+        other = recorder.sibling(child)
+        turn_key = other.open_turn()[0]
+        if turn_key:
+            other.turn_end(
+                turn_key,
+                completion=payload.get("summary"),
+                termination=semconv.TerminationReason.NATURAL,
+            )
+            other.flush()
 
     # --- compaction ----------------------------------------------------------
 
@@ -349,17 +443,39 @@ class CursorAdapter(Adapter):
         recorder.event("compact", attributes)
 
 
-def _tool_key(payload):
+def _transcript_path(payload):
+    return payload.get("transcript_path") or os.environ.get("CURSOR_TRANSCRIPT_PATH")
+
+
+def _parent_conversation(payload):
+    """The conversation a subagent's conversation was started from, if it is one."""
+    parent = payload.get("parent_conversation_id")
+    if not parent:
+        parent = cursor_transcript.subagent_ids(_transcript_path(payload))[0]
+    return parent if parent != payload.get("conversation_id") else None
+
+
+def _tool_key(payload, recorder):
+    """``tool_use_id``; without it, the arguments and the turn (item 4)."""
     return payload.get("tool_use_id") or digest_key(
-        payload.get("tool_name"), payload.get("tool_input")
+        payload.get("generation_id") or recorder.open_turn()[0],
+        payload.get("tool_name"),
+        payload.get("tool_input"),
     )
+
+
+def _input_key(payload):
+    # Without the tool's name, which the generic and MCP hooks spell differently.
+    return input_digest("", payload.get("tool_input"))
 
 
 def _shell_key(payload):
-    """Shell hooks carry no call id, so the command itself is the identity."""
-    return "shell/" + digest_key(
-        payload.get("generation_id"), payload.get("command"), payload.get("cwd")
-    )
+    """Shell hooks carry no call id, so the command itself is the identity.
+
+    Without ``cwd``: only ``beforeShellExecution`` has it, and a key the after
+    hook cannot rebuild leaves every command open.
+    """
+    return "shell/" + digest_key(payload.get("generation_id"), payload.get("command"))
 
 
 def _mcp_key(payload):
@@ -369,6 +485,10 @@ def _mcp_key(payload):
         payload.get("tool_name"),
         payload.get("tool_input"),
     )
+
+
+def _subagent_match(payload):
+    return digest_key(payload.get("subagent_type"), payload.get("task"))
 
 
 def _subagent_key(payload):

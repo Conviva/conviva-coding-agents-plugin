@@ -15,8 +15,12 @@ Two quirks drive the implementation:
   or at ``AfterAgent``.
 * **Nothing here has an id.** No turn id, no tool-use id, no request id. Turns
   are numbered from session state; tool calls are keyed by a hash of their
-  arguments, which means two identical calls in one turn collapse into one
-  span. That is the accepted cost of an id-less hook API.
+  arguments, and identical calls in one turn are numbered in the order they
+  start.
+
+Subagents run as ordinary tool calls here and fire no hooks of their own, so
+their work shows only as that call (action item 18). Interrupting a turn fires
+nothing either: the turn is closed by the next prompt or the session's end.
 """
 
 from .. import semconv
@@ -32,19 +36,29 @@ class GeminiCliAdapter(Adapter):
     npm_packages = ("@google/gemini-cli",)
 
     def _turn_key(self, recorder):
-        return recorder.recall("turn_key") or "turn-1"
+        return self.open_turn_key(recorder)
+
+    @staticmethod
+    def _close_interrupted_turn(recorder, signal):
+        """End a turn whose ``AfterAgent`` never came: the user stopped it."""
+        turn_key = recorder.recall("turn_key") or recorder.open_turn()[0]
+        if turn_key:
+            recorder.turn_cancel(turn_key, attributes={semconv.TURN_CANCEL_SIGNAL: signal})
+            recorder.remember("turn_key", None)
 
     # --- session -------------------------------------------------------------
 
     def on_session_start(self, payload, recorder):
+        resumed = payload.get("source") == "resume"
         recorder.session_start(
-            attributes={}, cwd=payload.get("cwd"), source=payload.get("source")
+            attributes={semconv.SESSION_RESUMED: True} if resumed else {}, cwd=payload.get("cwd"), source=payload.get("source")
         )
 
     def on_session_end(self, payload, recorder):
         # Gemini explicitly does not wait for this hook, which is exactly why
         # the export is handed to a detached flusher rather than done inline.
         recorder.llm_close()
+        self._close_interrupted_turn(recorder, "session_end")
         recorder.session_end(
             reason=payload.get("reason"),
             termination=(
@@ -59,6 +73,8 @@ class GeminiCliAdapter(Adapter):
     def on_before_agent(self, payload, recorder):
         # No turn id in the payload, so turns are counted. The counter lives in
         # session state and is incremented by turn_start itself.
+        recorder.llm_close()
+        self._close_interrupted_turn(recorder, "next_prompt")
         index = (recorder.recall("turn_index") or 0) + 1
         turn_key = "turn-%d" % index
         recorder.remember("turn_index", index)
@@ -170,6 +186,7 @@ class GeminiCliAdapter(Adapter):
             payload.get("tool_name") or "unknown",
             attributes=attributes,
             tool_input=payload.get("tool_input"),
+            repeatable=True,
         )
 
     def on_after_tool(self, payload, recorder):
@@ -190,6 +207,7 @@ class GeminiCliAdapter(Adapter):
             ok=error is None,
             error=error,
             failure_type="error" if error else None,
+            repeatable=True,
         )
 
     # --- everything else -----------------------------------------------------
@@ -220,7 +238,8 @@ def _tool_key(payload, recorder):
     """Hash the call, since Gemini issues no tool-use id.
 
     The turn is folded in so the same tool called in two different turns stays
-    two spans; within one turn, identical calls still collapse.
+    two spans. Identical calls within a turn share this key, and the recorder
+    numbers them (``repeatable``).
     """
     return digest_key(
         recorder.recall("turn_key") or "",

@@ -36,7 +36,11 @@ def sweep(config, logger, now=None, file_values=None):
             continue
         snapshot = state.read_path(path)
         session_key = snapshot.get("session_key")
-        if not session_key or state.path_for(config, session_key) != path:
+        if not session_key or path not in (
+            state.path_for(config, session_key, snapshot.get("agent")),
+            # Written before 1.5.1; the recorder adopts it.
+            state.path_for(config, session_key),
+        ):
             continue
         try:
             emitted += _recover(config, logger, session_key, snapshot, cutoff, file_values)

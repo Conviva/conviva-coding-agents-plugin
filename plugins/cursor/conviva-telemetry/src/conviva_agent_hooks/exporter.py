@@ -22,7 +22,9 @@ from . import config as config_module
 from . import otlp
 
 #: Retried; the collector is telling us to come back later.
-RETRYABLE_STATUS = frozenset((408, 429, 500, 502, 503, 504))
+#: 407 is a proxy on the way asking for credentials: the gateway never saw the
+#: request, so it says nothing about the spans.
+RETRYABLE_STATUS = frozenset((407, 408, 429, 500, 502, 503, 504))
 
 DEFAULT_TIMEOUT = 10.0
 DEFAULT_ATTEMPTS = 3
@@ -68,6 +70,76 @@ class ExportError(Exception):
         #: second or so an in-run retry would wait.
         self.retry_now = retryable if retry_now is None else retry_now
         self.status = status
+
+
+def classify(error):
+    """One word for why an export failed, safe to report: no URL, no message."""
+    status = getattr(error, "status", None)
+    if status == 407:
+        return "proxy"
+    if status:
+        return "http_%s" % status
+    text = str(error).lower()
+    if "tunnel connection failed" in text or "proxy" in text:
+        return "proxy"
+    if _VERIFY_FAILED.lower() in text:
+        return "tls_untrusted"
+    if "ssl" in text or "tls" in text:
+        return "tls"
+    if "nodename nor servname" in text or "name or service" in text or "getaddrinfo" in text or (
+        "name resolution" in text
+    ):
+        return "dns"
+    if "timed out" in text:
+        return "timeout"
+    if "refused" in text:
+        return "connection_refused"
+    return "network"
+
+
+def proxy_configured():
+    try:
+        return bool(urllib.request.getproxies().get("https"))
+    except Exception:
+        return False
+
+
+def _health_path(config):
+    return os.path.join(config.state_dir, "health", "export.json")
+
+
+def read_health(config):
+    """``{"failures", "last_error", "last_error_unix", "last_success_unix"}``."""
+    try:
+        with open(_health_path(config), "r", encoding="utf-8") as handle:
+            loaded = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def note_result(config, error=None, now=None):
+    """Record how an export went (action item 45). Only the flusher calls this."""
+    now = int(time.time() if now is None else now)
+    health = read_health(config)
+    if error is None:
+        if now - (health.get("last_success_unix") or 0) < 60 and not health.get("failing"):
+            return
+        health.update(last_success_unix=now, failing=False)
+    else:
+        health.update(
+            last_error=classify(error), last_error_unix=now, failing=True,
+            failures=int(health.get("failures") or 0) + 1,
+        )
+    path = _health_path(config)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temp = path + ".tmp-%d" % os.getpid()
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(health, handle)
+        os.replace(temp, path)
+    except OSError:
+        pass
 
 
 def trust_store_missing():
