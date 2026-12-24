@@ -1,6 +1,6 @@
 {
   "name": "conviva-telemetry",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "Exports coding-agent sessions, turns, tools and model usage as Conviva OTLP traces.",
   "author": {
     "name": "Conviva"

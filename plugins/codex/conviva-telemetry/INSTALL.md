@@ -79,8 +79,8 @@ That is the whole thing. It prints what it did and finishes by sending one test
 span, so you know it works before you close the terminal:
 
 ```
-Conviva coding-agent telemetry 1.6.0
-Installed 1.6.0 to ~/.conviva/coding-agents/1.6.0
+Conviva coding-agent telemetry 1.6.1
+Installed 1.6.1 to ~/.conviva/coding-agents/1.6.1
 Installed into ~/.cursor/hooks.json
 
 cursor       project eeQqMxPxoIZWpHl4OpkY2
@@ -145,7 +145,7 @@ startup phases. The installer turns this on and sends it to the same
 | Agent | File | What is written |
 |---|---|---|
 | Claude Code | `~/.claude/settings.json` | **Only with `--native-otel-claude-code`**, because its spans carry no agent reply (see below). `env`: `CLAUDE_CODE_ENABLE_TELEMETRY`, `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`, `OTEL_TRACES_EXPORTER=otlp`, `OTEL_EXPORTER_OTLP_TRACES_{ENDPOINT,PROTOCOL,HEADERS}`, `OTEL_RESOURCE_ATTRIBUTES`; `OTEL_METRICS_EXPORTER`/`OTEL_LOGS_EXPORTER=none` if you have not set them; `OTEL_LOG_USER_PROMPTS`/`OTEL_LOG_TOOL_DETAILS` unless `CONVIVA_TRACE_CONTENT=0` |
-| Codex CLI | `~/.codex/config.toml` | A marked block at the top: `otel.trace_exporter` (OTLP/HTTP, full traces URL) and `otel.span_attributes` |
+| Codex CLI | `~/.codex/config.toml` | A marked block at the top, or inside your `[otel]` table if you have one: `otel.trace_exporter` (OTLP/HTTP, full traces URL) and `otel.span_attributes`. Skipped, and taken out if already there, when you set `otel.trace_exporter`, `otel.span_attributes` or `otel.headers_helper` yourself, or write `otel = { ... }` on one line |
 | Gemini CLI | `~/.gemini/settings.json` | **Only with `--native-otel-gemini`.** A `telemetry` object. Gemini cannot export traces without also exporting logs and metrics, so it is off by default. |
 | Cursor | — | No native OpenTelemetry; hooks only. |
 

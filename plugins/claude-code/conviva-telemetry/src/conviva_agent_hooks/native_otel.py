@@ -25,7 +25,8 @@ claude-code    ``~/.claude/settings.json``  ``env`` block, per-signal
                                             ``OTEL_EXPORTER_OTLP_TRACES_*``
                                             (tracing is beta in Claude Code)
 codex          ``~/.codex/config.toml``     ``otel.trace_exporter`` in a
-                                            marked block at the top of the file
+                                            marked block at the top of the file,
+                                            or in the user's ``[otel]`` table
 gemini-cli     ``~/.gemini/settings.json``  ``telemetry`` object. **Opt-in**:
                                             Gemini cannot export traces without
                                             also exporting logs and metrics.
@@ -45,6 +46,7 @@ alone and the agent is skipped. What was written is recorded in
 
 import json
 import os
+import re
 import shutil
 import sys
 from urllib.parse import quote
@@ -325,9 +327,10 @@ def _toml_inline(mapping):
     )
 
 
-def codex_block(config):
+def codex_block(config, prefix="otel."):
     """The managed block. Dotted keys, not an ``[otel]`` table, so it can sit
-    at the top of the file and never capture keys that follow it."""
+    at the top of the file and never capture keys that follow it. ``prefix`` is
+    empty when it goes inside an ``[otel]`` table the user already has."""
     # Codex passes the endpoint to the OTLP exporter verbatim (no /v1/traces
     # appended), so this is the full traces URL.
     protocol = "json" if config.protocol == config_module.PROTOCOL_JSON else "binary"
@@ -340,32 +343,149 @@ def codex_block(config):
         CODEX_BEGIN,
         "# Written by the Conviva coding-agents installer; rewritten on reinstall,",
         "# removed by install.sh --uninstall. Traces only.",
-        "otel.trace_exporter = %s" % exporter,
-        "otel.span_attributes = %s" % _toml_inline(_attributes(config, "codex")),
+        "%strace_exporter = %s" % (prefix, exporter),
+        "%sspan_attributes = %s" % (prefix, _toml_inline(_attributes(config, "codex"))),
         CODEX_END,
     ]
     return "\n".join(lines) + "\n"
 
 
+#: The keys our block sets. A user's own value for either one wins.
+_CODEX_KEYS = ("trace_exporter", "span_attributes")
+
+#: Codex runs this command and adds the headers it prints to every OTLP/HTTP
+#: exporter, ours included: the user's own credentials would reach the gateway.
+_CODEX_HEADERS_HELPER = "headers_helper"
+
+_TOML_KEY = r"""(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|[A-Za-z0-9_-]+)"""
+_TOML_PATH = r"%s(?:[ \t]*\.[ \t]*%s)*" % (_TOML_KEY, _TOML_KEY)
+_TOML_STATEMENT = re.compile(
+    r"[ \t]*(?:(?P<open>\[\[?)[ \t]*(?P<table>%s)[ \t]*\]\]?|(?P<key>%s)[ \t]*=)"
+    % (_TOML_PATH, _TOML_PATH)
+)
+#: One lexical piece of a value: a string, a comment, or a single character.
+_TOML_PIECE = re.compile(
+    r'"""(?:[^\\]|\\.)*?"{3,5}|' r"'''.*?'{3,5}|"
+    r'"(?:[^"\\\n]|\\.)*"|' r"'[^'\n]*'|#[^\n]*|.",
+    re.DOTALL,
+)
+
+
+_TOML_ESCAPE = re.compile(
+    r'\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|(.))', re.DOTALL
+)
+_TOML_ESCAPES = {
+    "b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", "e": "\x1b", '"': '"', "\\": "\\",
+}
+
+
+class _TomlError(ValueError):
+    """The text is not TOML this module can find its way around in."""
+
+
+def _toml_key_part(part):
+    """One component of a key, as TOML reads it: ``"a\\u005fb"`` is ``a_b``."""
+
+    def decode(match):
+        code = match.group(1) or match.group(2) or match.group(3)
+        try:
+            return chr(int(code, 16)) if code else _TOML_ESCAPES[match.group(4)]
+        except (KeyError, ValueError, OverflowError):
+            raise _TomlError("bad escape in key %s" % part)
+
+    if part[0] == '"':
+        return _TOML_ESCAPE.sub(decode, part[1:-1])
+    return part[1:-1] if part[0] == "'" else part
+
+
+def _toml_statements(text):
+    """Yield ``(kind, path, start, end)`` for each statement in ``text``.
+
+    ``kind`` is ``"table"``, ``"array"`` (``[[...]]``), ``"key"`` or
+    ``"comment"`` (a line of its own, with ``path`` ``None``). ``path`` is absolute, and ``end`` is the offset
+    after the statement's last line. Just enough TOML to find these without
+    mistaking the inside of a string, an array or another table for one:
+    ``tomllib`` is 3.11+, and this also runs on macOS's own 3.9.
+
+    Raises :class:`_TomlError` where it would have to guess. The caller edits
+    the user's file by these offsets.
+    """
+    table, position = (), 0
+    while position < len(text):
+        start = position
+        match = _TOML_STATEMENT.match(text, position)
+        if match:
+            path = tuple(
+                _toml_key_part(part)
+                for part in re.findall(_TOML_KEY, match.group("table") or match.group("key"))
+            )
+            position = match.end()
+        depth, comment, closed = 0, False, False
+        while position < len(text):
+            piece = _TOML_PIECE.match(text, position).group()
+            position += len(piece)
+            if piece in ('"', "'"):
+                raise _TomlError("unclosed string")
+            if piece == "\n" and depth <= 0:
+                closed = True
+                break
+            if not match and piece[0] == "#":
+                comment = True
+            elif not match and not piece.isspace():
+                raise _TomlError("not a key, a table or a comment")
+            elif piece in ("[", "{"):
+                depth += 1
+            elif piece in ("]", "}"):
+                depth -= 1
+        if depth > 0 and not closed:
+            raise _TomlError("unclosed bracket")
+        if comment:
+            yield "comment", None, start, position
+        elif match and match.group("open"):
+            table = path
+            yield "array" if match.group("open") == "[[" else "table", path, start, position
+        elif match:
+            yield "key", table + path, start, position
+
+
 def _strip_codex_block(text):
-    """``text`` without our block, and whether there was one."""
-    start = text.find(CODEX_BEGIN)
-    if start < 0:
-        return text, False
-    end = text.find(CODEX_END, start)
-    if end < 0:
-        return text, False
-    end += len(CODEX_END)
-    if text[end : end + 1] == "\n":
-        end += 1
-    return text[:start] + text[end:], True
+    """``text`` without our block, and whether there was one.
+
+    A marker counts only as a comment on a line of its own. The same text in a
+    string is the user's, and cutting from there would take their settings.
+    """
+    begin = None
+    for kind, _, start, end in _toml_statements(text):
+        if kind != "comment":
+            continue
+        line = text[start:end].strip()
+        if line == CODEX_BEGIN and begin is None:
+            begin = start
+        elif line == CODEX_END and begin is not None:
+            return text[:begin] + text[end:], True
+    return text, False
 
 
-def _codex_has_foreign_otel(text):
-    """Does the user's own config already have an ``otel`` key or table?"""
-    import re
+def _codex_user_otel(text):
+    """What the user's own config says about ``otel``.
 
-    return bool(re.search(r'(?m)^\s*(\[\s*"?otel"?\s*[.\]]|"?otel"?\s*[.=])', text))
+    Returns ``(table_end, blocker)``: the offset just inside their ``[otel]``
+    table if they have one, and the setting that rules our block out, if any.
+    """
+    table_end, blocker = None, None
+    for kind, path, _, end in _toml_statements(text):
+        if kind == "comment" or path[0] != "otel":
+            continue
+        if len(path) > 1:
+            if path[1] in _CODEX_KEYS or path[1] == _CODEX_HEADERS_HELPER:
+                blocker = blocker or "otel." + path[1]
+        elif kind == "table":
+            table_end = end
+        else:
+            # ``otel = { ... }`` cannot be added to from outside the braces, and
+            # ``[[otel]]`` is a list.
+            blocker = blocker or "otel"
+    return table_end, blocker
 
 
 def _toml_check(text):
@@ -385,17 +505,57 @@ def _toml_check(text):
     return None
 
 
+def _render_codex(config, rest, table_end):
+    """``rest``, the user's own config, with our block added."""
+    if table_end is None:
+        rest = rest.lstrip("\n")
+        return codex_block(config) + ("\n" + rest if rest.strip() else "")
+    # TOML does not allow ``otel.x`` at the root next to an ``[otel]`` table,
+    # and Codex does not start on a file that has both.
+    head = rest[:table_end]
+    if not head.endswith("\n"):
+        head += "\n"
+    return head.lstrip("\n") + codex_block(config, prefix="") + rest[table_end:]
+
+
+def _codex_unreadable(path, error):
+    return Result(
+        "codex",
+        CONFLICT,
+        path,
+        "config.toml is not valid TOML (%s); fix it and run this again" % error,
+    )
+
+
 def _apply_codex(config, path, state, dry_run):
     original = _read_text(path)
-    rest, _ = _strip_codex_block(original)
-    if _codex_has_foreign_otel(rest):
+    try:
+        rest, installed = _strip_codex_block(original)
+        table_end, blocker = _codex_user_otel(rest)
+    except _TomlError as exc:
+        return _codex_unreadable(path, exc)
+    if installed and blocker:
+        # Codex does not start on a file that sets the same key twice, and the
+        # headers helper would send us their credentials. Theirs wins, and ours
+        # must not be left behind to go stale.
+        if not dry_run:
+            _write(path, rest.lstrip("\n"))
+            state.pop("codex", None)
         return Result(
             "codex",
             CONFLICT,
             path,
-            "config.toml already has an [otel] section; leaving it alone",
+            "config.toml now sets %s itself; %s our block and left yours"
+            % (blocker, "would have removed" if dry_run else "removed"),
         )
-    rendered = codex_block(config) + ("\n" + rest if rest.strip() else "")
+    if blocker:
+        return Result(
+            "codex",
+            CONFLICT,
+            path,
+            "config.toml already sets %s; leaving it alone" % blocker,
+        )
+    rendered = _render_codex(config, rest, table_end)
     error = _toml_check(rendered)
     if error:
         return Result("codex", CONFLICT, path, "result would not parse as TOML: %s" % error)
@@ -409,7 +569,10 @@ def _apply_codex(config, path, state, dry_run):
 
 def _remove_codex(path, state):
     original = _read_text(path)
-    rest, found = _strip_codex_block(original)
+    try:
+        rest, found = _strip_codex_block(original)
+    except _TomlError as exc:
+        return _codex_unreadable(path, exc)
     state.pop("codex", None)
     if not found:
         return Result("codex", ABSENT, path)
@@ -486,13 +649,14 @@ def apply(agent, target=None, dry_run=False, include_gemini=False, env=None):
     config = config_module.resolve(agent=agent, env=env)
     path = os.path.expanduser(target or TARGETS[agent])
     state = load_state(config)
+    before = dict(state)
     if agent == "claude-code":
         result = _apply_claude_code(config, path, state, dry_run, env)
     elif agent == "codex":
         result = _apply_codex(config, path, state, dry_run)
     else:
         result = _apply_gemini(config, path, state, dry_run)
-    if not dry_run and result.status == WROTE:
+    if not dry_run and state != before:
         _save_state(config, state)
     return result
 

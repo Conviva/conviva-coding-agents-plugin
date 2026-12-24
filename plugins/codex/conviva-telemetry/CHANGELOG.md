@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.6.1
+
+### What changes in your data
+
+- **More machines send Codex's native traces.** Anyone with an `otel` setting
+  in `~/.codex/config.toml`, even one only for logs, was skipped. Now only a
+  trace setup of their own is a reason to skip.
+
+### Data that was wrong or missing
+
+**A new customer key reaches Codex's native trace settings.** Once our block
+was in `config.toml`, any other `otel` setting in the file made every later
+install skip it, so it kept the old endpoint for good. A reinstall now updates
+it.
+
+**Codex starts again when you have an `[otel]` table.** Codex does not load a
+file that has both that table and our block, so the block now goes inside the
+table.
+
+**Your own trace setup still wins.** If you set `trace_exporter`,
+`span_attributes` or `headers_helper`, or write `otel = { ... }` on one line,
+we add nothing and take out our block if it was there. `headers_helper` is on
+the list because Codex would send the headers it prints to our gateway too.
+
+**Uninstall and reinstall cut only our own block.** Our marker text inside one
+of your strings was taken for the block, and the settings after it could be
+deleted. A `config.toml` that is not valid TOML is now left alone.
+
+A reinstall no longer adds a blank line under the block each time.
+
 ## 1.6.0
 
 ### What changes in your data
