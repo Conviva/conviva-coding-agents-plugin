@@ -12,10 +12,12 @@ respect and poorer in another:
   tool directly. It is parked under a name-derived key and adopted by the
   matching ``PreToolUse`` (see ``permission_key`` in the recorder).
 
-There is no usage anywhere in the hook surface, but there is a log: Codex
-writes every session to a rollout file (``transcript_path``) with a
+``PostModelRequest`` (Codex 0.164.0 and later) carries each request's usage.
+Codex also writes every session to a rollout file (``transcript_path``) with a
 ``token_usage_record`` after each model response. ``Stop`` and ``Interrupt``
-read the turn's usage back out of it — see :mod:`..codex_rollout`. Subagent
+report the turn's usage once, from whichever of the two saw more of it: an
+older Codex, or one where the hook was not approved yet, has only the rollout —
+see :mod:`..codex_rollout`. Subagent
 threads the turn spawned (the approval guardian, mostly) keep their own
 rollout files; their usage is read from those and reported on the same turn.
 
@@ -86,6 +88,15 @@ class CodexAdapter(Adapter):
 
     def _backfill_turn_usage(self, payload, recorder, turn_key, path):
         found = codex_rollout.turn_usage(path, turn_key)
+        hooked = (recorder.recall("model_requests") or {}).get(turn_key) or {}
+        source = "rollout"
+        seen = hooked.get("usage")
+        if seen and (not found or seen["total_tokens"] >= found["usage"]["total_tokens"]):
+            # Both are running totals of the same requests, so one or the other,
+            # never their sum. The hook misses requests made before it was
+            # approved; the rollout's format may change.
+            source = "hook"
+            found = dict(found or {"model": None}, usage=seen, calls=hooked["calls"])
         if not found:
             return None
 
@@ -100,7 +111,9 @@ class CodexAdapter(Adapter):
         if recorder.config.llm_request_spans:
             # A repeated Stop sends earlier requests again, with the same id
             # and start, which the backend keeps once.
-            recorder.llm_requests(codex_rollout.turn_requests(path, turn_key))
+            recorder.llm_requests(_merge_requests(
+                codex_rollout.turn_requests(path, turn_key), hooked.get("requests") or {}
+            ))
         count = int(reported.get("count") or 0)
         recorder.remember(
             "usage_reported",
@@ -115,7 +128,10 @@ class CodexAdapter(Adapter):
                 # Only meaningful for the first report of a turn; a later one
                 # is a delta, not a full turn.
                 "llm.calls": found.get("calls") if count == 0 else None,
-                "usage.source": "rollout",
+                "usage.source": source,
+                semconv.LLM_REQUESTS_DURATION_MS: (
+                    hooked.get("duration_ms") if count == 0 else None
+                ),
             },
         )
         return found
@@ -386,6 +402,79 @@ class CodexAdapter(Adapter):
             at_nanos=finished["end"],
         )
 
+    # --- model requests ------------------------------------------------------
+
+    def on_pre_model_request(self, payload, recorder):
+        """Note when a request started. Subscribed only with ``llmRequestSpans``."""
+        turn_id, key = payload.get("turn_id"), _request_key(payload)
+        started = now_nanos()
+
+        def change(turns):
+            turns = dict(turns or {})
+            _request_turn(turns, turn_id)["open"][key] = started
+            return turns, None
+
+        if turn_id and not _in_subagent_thread(payload):
+            recorder.revise("model_requests", change)
+
+    def on_post_model_request(self, payload, recorder):
+        """Add up what the turn's requests used, and report one that failed.
+
+        Kept for ``Stop`` rather than sent now: the turn's one ``llm`` span is
+        where its tokens are counted. A subagent thread's are left to its
+        rollout, which says which turn they belong to.
+        """
+        turn_id, key = payload.get("turn_id"), _request_key(payload)
+        if not turn_id:
+            return
+        ended = now_nanos()
+        # The first releases with this hook send no request id. The event's own
+        # then tells an event played back from another request just like it.
+        counted = key or recorder.event_id
+        usage = codex_rollout.normalize_usage(payload.get("token_usage"))
+        response_id = payload.get("response_id")
+
+        def change(turns):
+            turns = dict(turns or {})
+            turn = _request_turn(turns, turn_id)
+            started = turn["open"].pop(key, None)
+            if counted and counted in turn["counted"]:
+                return turns, started  # played back from the journal
+            if usage:
+                if counted:
+                    turn["counted"] = (turn["counted"] + [counted])[-_MAX_TURN_REQUESTS:]
+                total = turn["usage"] or {}
+                turn["usage"] = {
+                    name: value + (total.get(name) or 0) for name, value in usage.items()
+                }
+                turn["calls"] += 1
+            if started:
+                turn["duration_ms"] = (turn["duration_ms"] or 0) + (ended - started) // 1_000_000
+            if usage and recorder.config.llm_request_spans:
+                requests = turn["requests"]
+                requests[response_id or counted or "%s/%d" % (turn_id, ended)] = {
+                    "model": payload.get("model"), "usage": usage, "start": started, "end": ended,
+                    "measured": bool(started), "named": bool(response_id),
+                }
+                while len(requests) > _MAX_TURN_REQUESTS:
+                    del requests[next(iter(requests))]
+            return turns, started
+
+        started = None
+        if not _in_subagent_thread(payload):
+            started = recorder.revise("model_requests", change)
+        if payload.get("status") == "failed":
+            attributes = self._base_attributes(payload)
+            attributes[semconv.LLM_REQUEST_PREFIX + "attempt"] = payload.get("attempt_number")
+            attributes[semconv.LLM_REQUEST_PREFIX + "kind"] = payload.get("kind")
+            recorder.llm_request_failed(
+                counted or "%s/%d" % (turn_id, ended),
+                model=payload.get("model"),
+                start=started,
+                error=text_of(payload.get("error")),
+                attributes=attributes,
+            )
+
     # --- subagents -----------------------------------------------------------
 
     def on_subagent_start(self, payload, recorder):
@@ -418,7 +507,7 @@ class CodexAdapter(Adapter):
             {
                 semconv.COMPACT_TRIGGER: payload.get("trigger"),
                 semconv.CHAIN_COMPRESSION_EVENT: True,
-                "compact.phase": "pre",
+                semconv.COMPACT_PHASE: "pre",
             },
         )
 
@@ -428,9 +517,56 @@ class CodexAdapter(Adapter):
             {
                 semconv.COMPACT_TRIGGER: payload.get("trigger"),
                 semconv.CHAIN_COMPRESSION_EVENT: True,
-                "compact.phase": "post",
+                semconv.COMPACT_PHASE: "post",
             },
         )
+
+
+#: Turns, and requests in one, whose measurements are kept in session state.
+_MAX_REQUEST_TURNS = 8
+_MAX_TURN_REQUESTS = 200
+
+
+def _request_key(payload):
+    """One attempt at one request, or ``""`` on a Codex that sends no id."""
+    request_id = payload.get("request_id")
+    return "%s/%s" % (request_id, payload.get("attempt_number") or 1) if request_id else ""
+
+
+def _merge_requests(logged, hooked):
+    """The rollout's requests with the hook's times, and the ones it lacks.
+
+    Both name a request by its response id. A request that cannot be matched
+    for want of one is only used when the rollout has none at all.
+    """
+    for request in logged:
+        seen = hooked.get(request["key"])
+        if seen and seen["measured"]:
+            request.update(start=seen["start"], end=seen["end"], measured=True)
+    known = {request["key"] for request in logged}
+    matchable = not any(key.startswith("line-") for key in known)
+    missing = [
+        dict(seen, key=key) for key, seen in hooked.items()
+        if key not in known and (not logged or (matchable and seen["named"]))
+    ]
+    if not missing:
+        return logged
+    return sorted(logged + missing, key=lambda request: request.get("end") or 0)
+
+
+def _in_subagent_thread(payload):
+    return payload.get("thread_id") not in (None, payload.get("session_id"))
+
+
+def _request_turn(turns, turn_id):
+    if turn_id not in turns:
+        turns[turn_id] = {
+            "open": {}, "counted": [], "usage": None, "calls": 0, "duration_ms": None,
+            "requests": {},
+        }
+        while len(turns) > _MAX_REQUEST_TURNS:
+            del turns[next(iter(turns))]
+    return turns[turn_id]
 
 
 def _is_empty(response):

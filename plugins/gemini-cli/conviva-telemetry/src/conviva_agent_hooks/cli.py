@@ -88,6 +88,7 @@ def _run(argv, stdin):
     if not event:
         logger.debug("no event name in argv or payload; nothing to do")
         return EXIT_OK
+    payload = adapter.without_private_fields(event, payload)
 
     try:
         config = config_module.resolve(agent=adapter.name)
@@ -100,6 +101,7 @@ def _run(argv, stdin):
     logger = log.Logger.for_config(config)
     kept = journal.begin(config, adapter.name, event, payload)
     recorder = _recorder(config, adapter, payload, logger)
+    recorder.event_id = kept[1]["id"] if kept else None
     outcome = unhandled = None
     try:
         with limits.time_limit(limits.seconds_for(adapter.name, event)):
@@ -221,6 +223,8 @@ def _has_result(event, payload, recorder):
         return recorder.has_pending(semconv.SPAN_TURN)
     if name == "session_end":
         return recorder.has_pending(semconv.SPAN_SESSION)
+    if name == "post_model_request":
+        return recorder.has_pending(semconv.SPAN_LLM_REQUEST)
     if name == "subagent_stop":
         return recorder.has_pending(semconv.SPAN_SUBAGENT)
     return name.startswith(("post_", "after_", "permission_denied")) and recorder.has_pending(
@@ -239,6 +243,7 @@ def replay_event(entry, logger, file_values=None):
     payload = entry["payload"]
     config = config_module.resolve(agent=adapter.name, file_values=file_values)
     recorder = _recorder(config, adapter, payload, logger, spawn_flusher=False)
+    recorder.event_id = entry.get("id")
     recorder.late = (recorder.last_activity() or 0) > entry["at"]
     with at_time(entry["at"]):
         try:

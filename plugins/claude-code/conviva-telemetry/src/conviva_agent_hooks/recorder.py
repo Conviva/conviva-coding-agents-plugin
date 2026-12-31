@@ -49,6 +49,10 @@ MAX_CLOSED_TURNS = 8
 #: Background subagents remembered per session.
 MAX_BACKGROUND = 64
 
+#: How long a hook may take to close a turn before another may try. Longer than
+#: any hook is allowed to run.
+CLOSING_NANOS = 10 * 1_000_000_000
+
 
 #: The time an event being played back happened at, while it is.
 _replay_time = None
@@ -155,6 +159,10 @@ def _has_open_work(session_state):
 
 
 class Recorder(object):
+    #: The journal's name for the event being handled, the same when it is played
+    #: back. ``None`` when the journal is off, and then nothing is played back.
+    event_id = None
+
     def __init__(
         self,
         config,
@@ -353,8 +361,12 @@ class Recorder(object):
         for alias in semconv.content_aliases(key):
             attributes.setdefault(alias, clipped)
 
-    def _usage_attributes(self, attributes, model, usage):
-        """Token counts in both vocabularies, plus a derived cost when priced."""
+    def _usage_attributes(self, attributes, model, usage, billable=None):
+        """Token counts in both vocabularies, plus a derived cost when priced.
+
+        ``billable`` is one request's usage as it is billed, where the agent
+        counts differently from how :mod:`.pricing` does.
+        """
         if not usage:
             return
         mapping = (
@@ -376,7 +388,9 @@ class Recorder(object):
         if usage.get("cache_read_tokens") is not None:
             attributes[semconv.LLM_CACHE_HIT] = int(usage["cache_read_tokens"]) > 0
 
-        cost, source = pricing.cost_usd(model, usage, self.config.model_prices)
+        cost, source = pricing.cost_usd(
+            model, billable or usage, self.config.model_prices, one_request=billable is not None
+        )
         if cost is not None:
             attributes[semconv.LLM_TOKEN_COST_USD] = cost
             # Without this a stale built-in price table is indistinguishable
@@ -520,6 +534,40 @@ class Recorder(object):
         self._segment = None
         self._update(mutate)
         state.prune(self.config)
+        # Last, so that a slow disk costs this and not the session.
+        self._harness(cwd, source)
+
+    def _harness(self, cwd, source):
+        """Report what is installed around the model (CA-19)."""
+        if not self.config.capture_harness or source == "compact":
+            return  # after a compaction the same session just carries on
+        if self.host and self.host != self.agent:
+            return  # not the application whose files we would read
+        from . import harness
+
+        try:
+            attributes = harness.collect(
+                self.agent, cwd, max_chars=self.config.max_attribute_chars
+            )
+        except Exception as exc:
+            self.logger.debug("could not read the harness: %r" % (exc,))
+            return
+        if not attributes:
+            return
+        attributes[semconv.SESSION_SOURCE] = source
+        stamp = now_nanos()
+        # The same when the event is played back, so it is not counted twice.
+        key = self.event_id or str(stamp)
+        self._span(
+            name=semconv.SPAN_HARNESS,
+            span_id=ids.span_id(self.session_key, "harness", key),
+            parent_span_id=None,
+            trace_id=ids.harness_trace_id(self.session_key, key),
+            span_type=semconv.SpanType.CHAIN,
+            start_nanos=stamp,
+            end_nanos=stamp,
+            attributes=attributes,
+        )
 
     def session_end(self, attributes=None, reason=None, termination=None):
         """Emit the root span and retire the session's state."""
@@ -768,24 +816,64 @@ class Recorder(object):
             return None  # another hook closed it first
         return self._emit_turn(turn_key, record or {}, end, attributes, completion, termination)
 
-    def turn_cancel(self, turn_key, attributes=None,
-                    termination=semconv.TerminationReason.USER_CANCELLED):
-        """Close a turn whose closing hook will never come.
+    def claim_turn(self, turn_key):
+        """Whether the caller may close ``turn_key``; only one hook at a time may.
 
-        Claude Code fires no ``Stop`` when the user presses Esc, so the turn is
-        only known to be over when the next prompt (or the session end)
-        arrives. The turn, and every tool and subagent still open inside it,
-        is closed at the last moment the agent was seen doing anything rather
-        than now, which may be minutes later. Tools still waiting on approval
-        were refused: answering No and pressing Esc at the prompt both end the
-        turn this way.
+        A turn's end is worked out from several files before it is written. Two
+        hooks that both see it (an interrupt and the prompt sent right after)
+        would otherwise both report it. A claim lapses, so a hook that is
+        killed does not keep the turn open.
         """
-        if self.late:
+        now = time.time_ns()
+
+        def mutate(current):
+            record = (current.get("turns") or {}).get(turn_key)
+            if record is None or now - (record.get("closing") or 0) < CLOSING_NANOS:
+                return None
+            record["closing"] = now
+            return True
+
+        return bool(self._update(mutate, write_if_none=False)[1])
+
+    def unclaim_turn(self, turn_key):
+        """Closing it failed; leave it to the next hook that finds it open."""
+
+        def mutate(current):
+            record = (current.get("turns") or {}).get(turn_key) or {}
+            return record.pop("closing", None)
+
+        self._update(mutate, write_if_none=False)
+
+    def forget_turn_key(self, turn_key):
+        """Drop the remembered turn, unless a newer one has taken its place."""
+
+        def mutate(current):
+            values = current.get("adapter") or {}
+            return values.pop("turn_key") if values.get("turn_key") == turn_key else None
+
+        self._update(mutate, write_if_none=False)
+
+    def turn_cancel(self, turn_key, attributes=None,
+                    termination=semconv.TerminationReason.USER_CANCELLED, at_nanos=None):
+        """Close a turn that was stopped before it finished.
+
+        ``at_nanos`` is when it was stopped, where a hook reports that. Without
+        it the closing hook never came: the turn is only known to be over when
+        the next prompt (or the session end) arrives. The turn, and every tool
+        and subagent still open inside it, is closed at the last moment the
+        agent was seen doing anything rather than now, which may be minutes
+        later. Tools still waiting on approval were refused: answering No and
+        pressing Esc at the prompt both end the turn this way. A turn that is
+        no longer open has been reported, and is left alone.
+        """
+        if self.late and not at_nanos:
             return None  # that turn is newer than the event being played back
         fallback = now_nanos()
 
         def mutate(current):
             record = (current.get("turns") or {}).pop(turn_key, None)
+            if record is None:
+                return None
             if current.get("current_turn") == turn_key:
                 current["current_turn"] = None
             tools = current.get("tools") or {}
@@ -804,9 +892,11 @@ class Recorder(object):
                 subagents.pop(key)
             return record, open_tools, open_subagents, current.get("last_activity_unix_nano")
 
-        session_state, (record, open_tools, open_subagents, last_seen) = self._update(mutate)
-        record = record or {}
-        end = last_seen or fallback
+        session_state, closed = self._update(mutate, write_if_none=False)
+        if closed is None:
+            return None
+        record, open_tools, open_subagents, last_seen = closed
+        end = at_nanos or last_seen or fallback
         if record.get("start") and end < record["start"]:
             end = record["start"]
         trace, parent = self._turn_scope(session_state, turn_key)
@@ -822,7 +912,8 @@ class Recorder(object):
             self._emit_unfinished_subagent(agent_key, subagent, end, trace, parent)
 
         merged = dict(attributes or {})
-        merged[semconv.END_INFERRED] = True
+        if not at_nanos:
+            merged[semconv.END_INFERRED] = True
         return self._emit_turn(turn_key, record, end, merged, None, termination)
 
     def open_tools(self, turn_key=None):
@@ -1053,20 +1144,47 @@ class Recorder(object):
 
         Cursor names the MCP server only on its MCP hooks, not on the generic
         tool hook for the same call (action item 32). The generic one may call
-        the tool ``MCP:search`` where the other says ``search``.
+        the tool ``MCP:search`` where the other says ``search``. The input has
+        to be the same; only where a hook gave none is the one open call with
+        that name taken.
         """
 
         def mutate(current):
             tools = {
                 key: record for key, record in (current.get("tools") or {}).items()
-                if "/" not in key
+                if "/" not in key and not record.get("paired")
                 and re.split(r"[:/]|__", record.get("name") or "")[-1] == tool_name
             }
-            exact = [k for k, record in tools.items() if record.get("match") == match_key]
-            chosen = exact[-1] if exact else next(iter(tools)) if len(tools) == 1 else None
+            exact = [k for k, record in tools.items()
+                     if match_key and record.get("match") == match_key]
+            unknown = [k for k, record in tools.items() if not (match_key and record.get("match"))]
+            chosen = exact[-1] if exact else unknown[0] if len(unknown) == 1 else None
             if chosen is None:
                 return None
             tools[chosen].setdefault("attributes", {}).update(attributes)
+            # Taken, so an identical call running beside it finds its own.
+            tools[chosen]["paired"] = True
+            return chosen
+
+        return self._update(mutate, write_if_none=False)[1]
+
+    def pair_shell(self, command):
+        """The open generic call that is running ``command``, or ``None``.
+
+        For Cursor's shell hooks, which report a call the generic tool hooks
+        already did. Each call is given out once, oldest first.
+        """
+
+        def mutate(current):
+            same = {
+                key: record for key, record in (current.get("tools") or {}).items()
+                if "/" not in key and not record.get("paired")
+                and (record.get("attributes") or {}).get(semconv.SHELL_COMMAND) == command
+            }
+            if not same:
+                return None
+            chosen = min(same, key=lambda key: same[key].get("start") or 0)
+            same[chosen]["paired"] = True
             return chosen
 
         return self._update(mutate, write_if_none=False)[1]
@@ -1391,7 +1509,10 @@ class Recorder(object):
             merged["llm.chunks"] = record["chunks"]
         if record.get("completion"):
             self.text_attribute(merged, semconv.GEN_AI_COMPLETION, record["completion"])
-        self._usage_attributes(merged, model, record.get("usage"))
+        # Only Gemini CLI has hooks around the request, so only it gets here.
+        self._usage_attributes(
+            merged, model, record.get("usage"), pricing.gemini_billable(record.get("usage"))
+        )
 
         trace, parent = self._turn_scope(session_state, record.get("turn"))
         return self._span(
@@ -1471,6 +1592,8 @@ class Recorder(object):
             merged[prefix + "tool_call_ids"] = request.get("tool_call_ids") or None
             for name, value in (request.get("usage") or {}).items():
                 merged[prefix + name] = value
+            if request.get("measured"):
+                merged[prefix + "timing_source"] = "hook"
             end = request.get("end") or now_nanos()
             self._span(
                 name=semconv.SPAN_LLM_REQUEST,
@@ -1483,6 +1606,33 @@ class Recorder(object):
                 attributes=merged,
                 kind=semconv.SpanKind.CLIENT,
             )
+
+    def llm_request_failed(self, key, model=None, start=None, error=None, attributes=None):
+        """A model request that gave no response, which no usage record shows."""
+        end = now_nanos()
+        session_state = self._read()
+        trace, parent = self._turn_scope(session_state)
+        prefix = semconv.LLM_REQUEST_PREFIX
+        merged = dict(attributes or {})
+        merged["event"] = semconv.SPAN_LLM_REQUEST
+        merged[prefix + "id"] = key
+        merged[prefix + "model"] = model
+        merged[prefix + "status"] = "failed"
+        if error:
+            self.text_attribute(merged, prefix + "error", error)
+        return self._span(
+            name=semconv.SPAN_LLM_REQUEST,
+            span_id=ids.span_id(self.session_key, "llm_request", key),
+            parent_span_id=parent,
+            trace_id=trace,
+            span_type=semconv.SpanType.CHAIN,
+            start_nanos=start,
+            end_nanos=end,
+            attributes=merged,
+            kind=semconv.SpanKind.CLIENT,
+            status_code=semconv.StatusCode.ERROR,
+            status_message="model request failed",
+        )
 
     # --- subagents -----------------------------------------------------------
 
@@ -1603,7 +1753,7 @@ class Recorder(object):
         session_state = self._read()
         merged = dict(attributes or {})
         merged["event"] = name
-        trace, parent = self._turn_scope(session_state)
+        trace, parent = self._turn_scope(session_state, self._turn_of(session_state or {}, merged))
         return self._span(
             name=name,
             span_id=ids.span_id(self.session_key, "event", name, str(stamp)),
@@ -1696,8 +1846,11 @@ class Recorder(object):
         # usually runs seconds after a tool already triggered a flush. Holding
         # the root back leaves every child of that trace unassembled at the
         # far end, so this never waits for the interval.
+        # Except the harness span: nothing waits for it, and in CI it would hold
+        # up the start of the session until it was sent.
         completes_trace = self._urgent or any(
-            s.get("parent_span_id") is None for s in self._pending
+            s.get("parent_span_id") is None and s["name"] != semconv.SPAN_HARNESS
+            for s in self._pending
         )
         completes_session = final or any(
             s["name"] == semconv.SPAN_SESSION for s in self._pending

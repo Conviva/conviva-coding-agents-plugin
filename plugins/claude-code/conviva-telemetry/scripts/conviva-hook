@@ -61,6 +61,9 @@ is_off() {
 keep() {
     [ -n "$payload" ] && [ -n "$1" ] && [ -n "$2" ] || return 0
     case "$1$2" in *[!A-Za-z-]*) return 0 ;; esac
+    # These hold what the user typed into a form, and whole files. The engine
+    # drops that before it writes anything (private_fields); this cannot.
+    case "$2" in ElicitationResult|beforeReadFile) return 0 ;; esac
     case "$(printf '%s' "$CONVIVA_AGENT_HOOKS_DISABLED" | tr 'A-Z' 'a-z')" in
         1|true|yes|on|enabled) return 0 ;;
     esac

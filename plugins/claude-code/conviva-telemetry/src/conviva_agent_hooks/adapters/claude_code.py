@@ -13,13 +13,20 @@ Two things make this the richest of the four adapters:
   real inputs on this agent.
 
 Events are matched by name; the ones this file does not implement (``Setup``,
-``TeammateIdle``, worktree events, and so on) fall through to
+worktree events, and so on) fall through to
 :meth:`Adapter.handle`'s no-op.
 """
 
-from .. import semconv, transcript
+from types import MappingProxyType
+from urllib.parse import urlsplit
 
+from .. import redact, semconv, transcript
+from ..recorder import now_nanos
 from .base import Adapter, input_digest, text_of
+
+
+#: A tool result written this close to an interrupt was caused by it.
+_INTERRUPT_GRACE_NANOS = 2 * 1_000_000_000
 
 
 class ClaudeCodeAdapter(Adapter):
@@ -27,6 +34,8 @@ class ClaudeCodeAdapter(Adapter):
     session_keys = ("session_id",)
     executables = ("claude",)
     npm_packages = ("@anthropic-ai/claude-code",)
+    #: What the user typed into an MCP server's form.
+    private_fields = MappingProxyType({"ElicitationResult": ("content",)})
 
     def agent_version_from_files(self, payload):
         # Every transcript line carries the version of the process writing it.
@@ -103,15 +112,31 @@ class ClaudeCodeAdapter(Adapter):
             recorder.llm_requests(requests[::-1])
         return found
 
-    def _close_interrupted_turn(self, payload, recorder, turn_key, signal):
+    def _close_interrupted_turn(self, payload, recorder, turn_key, signal, at_nanos=None):
         """Close a turn that ended without ``Stop`` (matrix: user interrupts).
 
-        Esc fires no hook on Claude Code. The turn is found still open when the
-        next prompt or the session end arrives, and closed then as
-        ``user_cancelled``. Its tokens are read now and kept on this turn, so
-        they are neither lost nor added to the next one.
+        Claude Code before 2.1.335 fires no hook for Esc, and later versions
+        skip it in some cases. The turn is then found still open when the next
+        prompt or the session end arrives, and closed as ``user_cancelled``.
+        Its tokens are read now and kept on this turn, so they are neither lost
+        nor added to the next one. ``at_nanos`` is set when ``Interrupt`` did
+        fire, and is when the turn really ended.
+
+        The prompt and ``Interrupt`` can run at the same time. The first to
+        claim the turn reports it, with its tokens; the other does nothing.
         """
-        skip = False
+        if not recorder.claim_turn(turn_key):
+            return
+        try:
+            self._report_interrupted_turn(payload, recorder, turn_key, signal, at_nanos)
+        except BaseException:
+            recorder.unclaim_turn(turn_key)
+            raise
+        recorder.forget_turn_key(turn_key)
+
+    def _report_interrupted_turn(self, payload, recorder, turn_key, signal, at_nanos):
+        # The next prompt may be in the transcript already.
+        skip = signal == "interrupt_hook"
         if signal == "next_prompt":
             prompt = payload.get("prompt")
             skip = prompt if isinstance(prompt, str) and prompt.strip() else True
@@ -120,31 +145,44 @@ class ClaudeCodeAdapter(Adapter):
             recorder,
             turn_key,
             skip_newest_prompt=skip,
-            at_nanos=recorder.last_activity(),
+            at_nanos=at_nanos or recorder.last_activity(),
         )
+        # Stopping a running tool gives it the same result as answering No.
+        # Only the hook's reason tells the two apart.
+        stopped = at_nanos if payload.get("reason") != "permission_denied" else None
         # A No the transcript recorded is closed at the moment it was given;
         # anything still waiting is left to turn_cancel, which ends it with
         # the turn.
-        self._close_refused_tools(payload, recorder, turn_key, include_unanswered=False)
+        self._close_refused_tools(
+            payload, recorder, turn_key, include_unanswered=False, stopped_nanos=stopped
+        )
         attributes = self._base_attributes(payload)
         attributes.update(_message_source(payload, turn_key))
-        attributes[semconv.TURN_CANCEL_SIGNAL] = (
-            "transcript_marker" if found and found.get("interrupted") else signal
-        )
-        recorder.turn_cancel(turn_key, attributes=attributes)
-        recorder.remember("turn_key", None)
+        if at_nanos:
+            attributes[semconv.TURN_INTERRUPT_SOURCE] = payload.get("source")
+            attributes[semconv.TURN_INTERRUPT_REASON] = payload.get("reason")
+        elif found and found.get("interrupted"):
+            signal = "transcript_marker"
+        attributes[semconv.TURN_CANCEL_SIGNAL] = signal
+        recorder.turn_cancel(turn_key, attributes=attributes, at_nanos=at_nanos)
 
-    def _close_refused_tools(self, payload, recorder, turn_key, include_unanswered=True):
+    def _close_refused_tools(self, payload, recorder, turn_key, include_unanswered=True,
+                             stopped_nanos=None):
         """Close this turn's tool calls the user said No to (action item A2).
 
         Answering No fires no hook on Claude Code; the only record is the tool
         result in the transcript. When the model carries on after the refusal,
-        the turn reaches ``Stop`` with that tool still open.
+        the turn reaches ``Stop`` with that tool still open. With
+        ``stopped_nanos``, a refusal written at that moment is the interrupt
+        cutting off a running tool, not an answer.
         """
         open_tools = recorder.open_tools(turn_key)
         if not open_tools:
             return
         results = transcript.tool_results(payload.get("transcript_path"), open_tools)
+        for found in results.values():
+            if stopped_nanos and abs(stopped_nanos - (found["at"] or 0)) < _INTERRUPT_GRACE_NANOS:
+                found["rejected"] = False
         recorder.close_refused_tools(
             {key: found["at"] for key, found in results.items() if found["rejected"]},
             signal="transcript",
@@ -242,6 +280,17 @@ class ClaudeCodeAdapter(Adapter):
             termination=semconv.TerminationReason.NATURAL,
         )
         recorder.remember("turn_key", None)
+
+    def on_interrupt(self, payload, recorder):
+        """The turn was stopped (Claude Code 2.1.335 and later).
+
+        The next prompt can be sent while this runs and may have closed the
+        turn already, so only a turn that is still open is closed.
+        """
+        self._close_interrupted_turn(
+            payload, recorder, self._turn_key(payload, recorder), "interrupt_hook",
+            at_nanos=now_nanos(),
+        )
 
     def on_stop_failure(self, payload, recorder):
         turn_key = self._turn_key(payload, recorder)
@@ -435,24 +484,129 @@ class ClaudeCodeAdapter(Adapter):
         )
 
     def on_pre_compact(self, payload, recorder):
+        self._compact(payload, recorder, "pre")
+
+    def on_post_compact(self, payload, recorder):
+        self._compact(payload, recorder, "post")
+
+    @staticmethod
+    def _compact(payload, recorder, phase):
         recorder.event(
             "compact",
             {
                 semconv.COMPACT_TRIGGER: payload.get("trigger"),
                 semconv.CHAIN_COMPRESSION_EVENT: True,
+                semconv.COMPACT_PHASE: phase,
             },
         )
 
-    def on_pre_model_switch(self, payload, recorder):
+    def on_post_model_switch(self, payload, recorder):
+        """The model changed.
+
+        Not ``PreModelSwitch``: another hook can still block that switch, it
+        misses the ones Claude Code makes itself, and Claude Code blocks the
+        switch if the hook times out.
+        """
         recorder.event(
             "model_switch",
             {
                 "model.from": payload.get("from_model"),
                 "model.to": payload.get("to_model"),
+                "model.switch_source": payload.get("source"),
             },
         )
         if payload.get("to_model"):
             recorder.remember_model(payload["to_model"])
+
+    # These run before the thing they announce, so another hook can still stop
+    # it. They are markers because nothing reliable says when it ended.
+
+    def on_task_created(self, payload, recorder):
+        self._task(payload, recorder, "created")
+
+    def on_task_completed(self, payload, recorder):
+        self._task(payload, recorder, "completed")
+
+    def _task(self, payload, recorder, phase):
+        attributes = self._base_attributes(payload)
+        attributes[semconv.TASK_PHASE] = phase
+        attributes[semconv.TASK_ID] = payload.get("task_id")
+        attributes[semconv.TEAMMATE_NAME] = payload.get("teammate_name")
+        recorder.text_attribute(attributes, semconv.TASK_SUBJECT, payload.get("task_subject"))
+        recorder.text_attribute(
+            attributes, semconv.TASK_DESCRIPTION, payload.get("task_description")
+        )
+        recorder.event("task", attributes)
+
+    def on_teammate_idle(self, payload, recorder):
+        attributes = self._base_attributes(payload)
+        attributes[semconv.TEAMMATE_NAME] = payload.get("teammate_name")
+        recorder.event("teammate_idle", attributes)
+
+    def on_elicitation(self, payload, recorder):
+        """An MCP server asks the user for input."""
+        attributes = self._elicitation(payload, "request")
+        # The host only: a sign-in URL can carry a token. The message often
+        # repeats the URL, so it is left out as well.
+        attributes[semconv.ELICITATION_URL_HOST] = _url_host(payload.get("url"))
+        if not payload.get("url") and payload.get("mode") != "url":
+            recorder.text_attribute(
+                attributes, semconv.ELICITATION_MESSAGE, payload.get("message")
+            )
+        recorder.event("elicitation", attributes)
+
+    def on_elicitation_result(self, payload, recorder):
+        """The user answered. What they answered is in ``private_fields``."""
+        attributes = self._elicitation(payload, "response")
+        attributes[semconv.ELICITATION_ACTION] = payload.get("action")
+        recorder.event("elicitation", attributes)
+
+    def _elicitation(self, payload, phase):
+        attributes = self._base_attributes(payload)
+        attributes[semconv.ELICITATION_PHASE] = phase
+        attributes[semconv.ELICITATION_ID] = payload.get("elicitation_id")
+        attributes[semconv.ELICITATION_MODE] = payload.get("mode")
+        attributes[semconv.MCP_SERVER_NAME] = payload.get("mcp_server_name")
+        return attributes
+
+    def on_user_prompt_expansion(self, payload, recorder):
+        """The user typed a command or skill, which fires no tool hook.
+
+        A skill Claude starts itself is a call of the ``Skill`` tool instead.
+        """
+        attributes = self._command(payload)
+        attributes[semconv.COMMAND_TYPE] = payload.get("expansion_type")
+        recorder.text_attribute(
+            attributes, semconv.COMMAND_ARGS, payload.get("command_args") or None
+        )
+        recorder.event("command", attributes)
+
+    def on_pre_skill_shell_command(self, payload, recorder):
+        """A shell command a skill runs while it loads; no tool hook has it.
+
+        Unlike a tool's, the command counts as content: the arguments the user
+        typed are already filled in.
+        """
+        attributes = self._command(payload)
+        attributes[semconv.COMMAND_INVOKED_BY] = payload.get("invoked_by")
+        tool_input = payload.get("tool_input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if recorder.config.capture_content and isinstance(command, str):
+            attributes[semconv.SHELL_COMMAND] = redact.scrub(command)[:2048]
+        recorder.event("skill_shell", attributes)
+
+    def _command(self, payload):
+        attributes = self._base_attributes(payload)
+        attributes[semconv.COMMAND_NAME] = payload.get("command_name")
+        attributes[semconv.COMMAND_SOURCE] = payload.get("command_source")
+        return attributes
+
+
+def _url_host(url):
+    try:
+        return urlsplit(url).hostname if isinstance(url, str) else None
+    except ValueError:
+        return None
 
 
 def _prompt_id(payload):
@@ -503,8 +657,6 @@ def _tool_detail(payload):
         # The command is the single most useful attribute on a coding-agent
         # trace, and it is not content in the sense the capture flag guards —
         # but it can still contain a token, so it is scrubbed on the way in.
-        from .. import redact
-
         detail[semconv.SHELL_COMMAND] = redact.scrub(tool_input["command"])[:2048]
     for key in ("file_path", "path", "notebook_path"):
         if isinstance(tool_input.get(key), str):

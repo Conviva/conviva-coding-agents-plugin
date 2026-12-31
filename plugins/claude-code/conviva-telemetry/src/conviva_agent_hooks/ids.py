@@ -80,6 +80,14 @@ def turn_trace_id(session_key: str, turn_key: str) -> bytes:
     return _trace((session_key, "turn", turn_key))
 
 
+def harness_trace_id(session_key: str, start_key: str) -> bytes:
+    """Trace for what was installed at one start of the session.
+
+    Not the session's own trace, whose root may be hours away or never come.
+    """
+    return _trace((session_key, "harness", start_key))
+
+
 def span_id(session_key: str, domain: str, *parts) -> bytes:
     """An 8-byte span id for ``domain`` within ``session_key``.
 

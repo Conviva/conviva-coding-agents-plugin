@@ -244,10 +244,16 @@ TOOL_EXIT_CODE = "tool.exit_code"
 TOOL_STDERR = "tool.stderr"
 #: Where a result the hook did not carry was read from.
 TOOL_RESULT_SOURCE = "tool.result_source"
+#: On Cursor's dedicated shell or MCP span when the generic tool hooks report
+#: the same call: that call's ``tool.use_id``. Leave these spans out of counts
+#: and duration sums.
+TOOL_DUPLICATE_OF = "tool.duplicate_of"
 #: Everything on a per-request span sits under this, and the span is not typed
 #: as an LLM call. The turn's summary already holds the same tokens under the
 #: usual names, so anything adding those up must not find them twice.
 LLM_REQUEST_PREFIX = "llm_request."
+#: How long the turn's model requests took together, as measured by hooks.
+LLM_REQUESTS_DURATION_MS = "llm.requests_duration_ms"
 TOOL_INPUT = LANTERN_TOOL_INPUT
 TOOL_OUTPUT = LANTERN_TOOL_OUTPUT
 
@@ -273,6 +279,9 @@ AGENT_DEPTH = "agent.depth"
 SUBAGENT_END_SOURCE = "subagent.end_source"
 
 COMPACT_TRIGGER = "compact.trigger"
+#: ``pre`` or ``post``. An agent with both hooks sends two markers for one
+#: compaction, so count only one of the phases.
+COMPACT_PHASE = "compact.phase"
 COMPACT_CONTEXT_TOKENS = "compact.context_tokens"
 COMPACT_CONTEXT_WINDOW = "compact.context_window"
 
@@ -281,6 +290,28 @@ SHELL_COMMAND = "shell.command"
 SHELL_SANDBOXED = "shell.sandbox"
 FILE_PATH = "file.path"
 FILE_EDIT_COUNT = "file.edit_count"
+
+#: ``created`` or ``completed``: one marker each, so count one of the phases.
+TASK_PHASE = "task.phase"
+TASK_ID = "task.id"
+TASK_SUBJECT = "task.subject"
+TASK_DESCRIPTION = "task.description"
+TEAMMATE_NAME = "teammate.name"
+
+#: ``request`` or ``response``. A request another hook answers, or that is still
+#: open when the turn ends, has no response.
+ELICITATION_PHASE = "elicitation.phase"
+ELICITATION_ID = "elicitation.id"
+ELICITATION_MODE = "elicitation.mode"
+ELICITATION_ACTION = "elicitation.action"
+ELICITATION_MESSAGE = "elicitation.message"
+ELICITATION_URL_HOST = "elicitation.url_host"
+
+COMMAND_NAME = "command.name"
+COMMAND_TYPE = "command.type"
+COMMAND_SOURCE = "command.source"
+COMMAND_ARGS = "command.args"
+COMMAND_INVOKED_BY = "command.invoked_by"
 
 MODEL_PARAMS_PREFIX = "model.param."
 
@@ -312,9 +343,13 @@ SPANS_DROPPED_PREFIX = "session.spans_dropped."
 END_INFERRED = "end_time.inferred"
 
 #: How a turn closed without its ``Stop`` was recognized as cancelled:
-#: ``transcript_marker`` when Claude Code recorded the interrupt, or
-#: ``next_prompt`` / ``session_end`` when only the later event says so.
+#: ``interrupt_hook`` when Claude Code's ``Interrupt`` said so at the time,
+#: ``transcript_marker`` when only its transcript did, or ``next_prompt`` / ``session_end`` when only the later event says so.
 TURN_CANCEL_SIGNAL = "turn.cancel_signal"
+#: Who or what stopped the turn (``user``, ``session``, ``system``) and why
+#: (``stop``, ``permission_denied``, ``rewind``, ``other``), in Claude Code's words.
+TURN_INTERRUPT_SOURCE = "turn.interrupt_source"
+TURN_INTERRUPT_REASON = "turn.interrupt_reason"
 
 #: How a refused tool call was recognized when no hook reported the refusal:
 #: ``transcript`` when Claude Code's tool result says the user said No,
@@ -362,6 +397,9 @@ SPAN_SUBAGENT = "subagent"
 SPAN_DOCTOR = "doctor"
 #: One per machine and agent, daily and at session start (F1). Diagnostic.
 SPAN_HEARTBEAT = "heartbeat"
+#: The skills, plugins, MCP servers and hooks installed when a session started,
+#: under ``harness.*``: see :mod:`.harness`. In a trace of its own.
+SPAN_HARNESS = "harness"
 
 #: Marks a span the plugin invented to test itself, so it can be excluded from
 #: anything that counts real work. ``doctor`` has to send a span that routes

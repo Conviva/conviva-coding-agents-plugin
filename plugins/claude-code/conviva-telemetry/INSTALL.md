@@ -8,8 +8,8 @@ It works in two ways at once:
 
 - **Hooks** (every agent): the plugin turns the agent's hook events into spans,
   and scrubs credentials before sending.
-- **Native OpenTelemetry** (Codex; Claude Code with `--native-otel-claude-code`;
-  Gemini CLI with `--native-otel-gemini`; Cursor has none): the installer turns on the agent's
+- **Native OpenTelemetry** (Claude Code and Codex; Gemini CLI with
+  `--native-otel-gemini`; Cursor has none): the installer turns on the agent's
   own trace export and points it at the same place. These spans add request
   latency, time to first token and retries. They are sent by the agent
   directly, so the plugin's credential scrubbing does not apply to them. See
@@ -18,6 +18,52 @@ It works in two ways at once:
 Choose a native plugin or extension bundle if you want it to appear in your
 agent's plugin UI. The standalone shell installers below instead register
 user-level hooks directly. Both paths run the same telemetry engine.
+
+## Authorize the standalone Codex hooks at install time
+
+Run this as the user who will run Codex, after reviewing the bundled hooks
+and approving telemetry collection. By default it includes prompts, tool
+arguments and model output. See the content controls below.
+
+```sh
+sh install-conviva-codex.sh
+# From a checkout, use sh scripts/install.sh codex
+```
+
+Standalone installs that include Codex authorize the bundled hooks by default.
+Use `--no-trust-codex-hooks` to skip authorization and review them in `/hooks`.
+This does not revoke existing approvals or disable native trace export.
+The previous `--trust-codex-hooks` flag still works. Dry runs, uninstall and
+background repairs never grant trust.
+
+Before changing your installation, the installer checks the Codex executables
+bundled with ChatGPT and Codex on macOS, then Codex on PATH. It tests all
+bundled events and verifies saved approvals in a temporary home. It uses the
+first compatible executable. To select a specific installation, set
+`CONVIVA_CODEX_BIN` to its absolute path. The installer will only try that
+executable. It checks the executable format, owner, and write permissions
+of the file and its directories. These checks do not verify a publisher
+signature. Only use a Codex installation you trust.
+
+Reinstalls keep existing commands in their original slots, including shared
+groups. Only missing events are appended. Disabled hooks stay disabled even
+when trusted. Review modified or duplicate Conviva entries before reinstalling.
+The installer verifies saved approvals in a fresh process.
+Restart Codex to load changes. This check does not test telemetry delivery.
+
+If no suitable executable is available or Codex cannot confirm approval,
+installation continues. Review the Conviva entries in `/hooks` after restarting
+Codex. Existing approvals are kept. If hooks are disabled in `[features]`,
+the installer leaves them disabled and skips approval.
+
+If automatic setup detects an unsafe configuration, such as a symlinked
+`config.toml`, invalid configuration or a different `CODEX_HOME`, it skips
+Codex before editing its settings. Other agents still install. The command
+returns nonzero so you can correct the issue and retry.
+
+An existing config is backed up before the authorization write. Reconcile any
+later edits before restoring that backup. Uninstall removes the commands and
+leaves Codex's stored trust decisions in place.
 
 ## Native local plugins and extension
 
@@ -79,8 +125,8 @@ That is the whole thing. It prints what it did and finishes by sending one test
 span, so you know it works before you close the terminal:
 
 ```
-Conviva coding-agent telemetry 1.6.1
-Installed 1.6.1 to ~/.conviva/coding-agents/1.6.1
+Conviva coding-agent telemetry 1.7.0
+Installed 1.7.0 to ~/.conviva/coding-agents/1.7.0
 Installed into ~/.cursor/hooks.json
 
 cursor       project eeQqMxPxoIZWpHl4OpkY2
@@ -144,7 +190,7 @@ startup phases. The installer turns this on and sends it to the same
 
 | Agent | File | What is written |
 |---|---|---|
-| Claude Code | `~/.claude/settings.json` | **Only with `--native-otel-claude-code`**, because its spans carry no agent reply (see below). `env`: `CLAUDE_CODE_ENABLE_TELEMETRY`, `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`, `OTEL_TRACES_EXPORTER=otlp`, `OTEL_EXPORTER_OTLP_TRACES_{ENDPOINT,PROTOCOL,HEADERS}`, `OTEL_RESOURCE_ATTRIBUTES`; `OTEL_METRICS_EXPORTER`/`OTEL_LOGS_EXPORTER=none` if you have not set them; `OTEL_LOG_USER_PROMPTS`/`OTEL_LOG_TOOL_DETAILS` unless `CONVIVA_TRACE_CONTENT=0` |
+| Claude Code | `~/.claude/settings.json` | `env`: `CLAUDE_CODE_ENABLE_TELEMETRY`, `CLAUDE_CODE_ENHANCED_TELEMETRY_BETA`, `OTEL_TRACES_EXPORTER=otlp`, `OTEL_EXPORTER_OTLP_TRACES_{ENDPOINT,PROTOCOL,HEADERS}`, `OTEL_RESOURCE_ATTRIBUTES`; `OTEL_METRICS_EXPORTER`/`OTEL_LOGS_EXPORTER=none` if you have not set them; `OTEL_LOG_USER_PROMPTS`/`OTEL_LOG_TOOL_DETAILS` unless `CONVIVA_TRACE_CONTENT=0` |
 | Codex CLI | `~/.codex/config.toml` | A marked block at the top, or inside your `[otel]` table if you have one: `otel.trace_exporter` (OTLP/HTTP, full traces URL) and `otel.span_attributes`. Skipped, and taken out if already there, when you set `otel.trace_exporter`, `otel.span_attributes` or `otel.headers_helper` yourself, or write `otel = { ... }` on one line |
 | Gemini CLI | `~/.gemini/settings.json` | **Only with `--native-otel-gemini`.** A `telemetry` object. Gemini cannot export traces without also exporting logs and metrics, so it is off by default. |
 | Cursor | — | No native OpenTelemetry; hooks only. |
@@ -156,12 +202,16 @@ Code, `conversation.id` for Codex), **not `convID`**. None of these agents can
 be configured to add a per-session attribute. Native spans therefore only show
 up in a project if the gateway routes on those attributes.
 
-**Why Claude Code's is off by default.** Its spans hold the user's prompt only
-in a `user_prompt` attribute, and the agent's reply in no span (only in a log
-event, and logs are not exported). Its token counts repeat the hooks', so a view
-that adds both counts every turn twice. The hook spans carry prompt and reply
-on `input.value` / `output.value`. A reinstall without the flag removes what an
-earlier install wrote.
+**Do not add Claude Code's two sources together.** The token counts on its
+native spans repeat the hooks', so a view that adds both counts every turn
+twice. Filter on `conviva.telemetry.source`. The native spans hold the user's
+prompt only in a `user_prompt` attribute, and the agent's reply in no span (only
+in a log event, and logs are not exported). The hook spans carry both, on
+`input.value` / `output.value`.
+
+Claude Code's native traces are on by default since 1.7.0. Install commands that
+still pass `--native-otel-claude-code` keep working. Installing with
+`--no-native-otel` removes what an earlier install wrote for Claude Code.
 
 Claude Code's tracing is a beta feature: span names and attributes can change
 between releases. Restart the agent after installing, because both agents read
@@ -179,7 +229,6 @@ and restores it on uninstall. What was written is recorded in
 ```sh
 ./install.sh --no-native-otel        # hooks only
 ./install.sh --native-otel-gemini    # include Gemini CLI
-./install.sh --native-otel-claude-code   # include Claude Code
 PYTHONPATH=~/.conviva/coding-agents/current/src python3 -m conviva_agent_hooks native-otel claude-code --uninstall
 ```
 
@@ -203,7 +252,8 @@ AWS keys, JWTs, `user:token@` in a git remote) is stripped before it becomes an
 attribute. Until a hook has dealt with an event, the raw event is kept in
 `~/.conviva/agent-hooks/journal`, not yet redacted and readable only by you. It
 normally exists for milliseconds; one that could not be processed stays up to
-seven days. `CONVIVA_AGENT_JOURNAL=0` turns that off.
+seven days. `CONVIVA_AGENT_JOURNAL=0` turns that off. Answers typed into an MCP
+server's form and the contents of files Cursor reads are never kept or sent.
 
 Native spans are sent by the agent itself and are **not** scrubbed. With content
 on, Claude Code includes prompts and tool details in them
@@ -282,14 +332,15 @@ Everything has a working default; you only set these to change something.
 | `CONVIVA_AGENT_HOOKS_DISABLED` | unset | `1` turns the plugin off without uninstalling |
 | `CONVIVA_AGENT_USER_ID` | OS username | Who spans are attributed to; `none` attributes them to nobody |
 | `CONVIVA_TRACE_CONTENT` | `true` | `false` stops capturing prompts, tool arguments and output |
-| `CONVIVA_AGENT_CAPTURE_FILE_EVENTS` | `false` | `true` also spans file *reads* (high volume). For Cursor use `"captureFileEvents": true` in the config file and re-run the installer, which then adds the read hook |
+| `CONVIVA_AGENT_CAPTURE_FILE_EVENTS` | `true` | `false` stops recording the files Cursor *reads* (high volume). Use `"captureFileEvents": false` in the config file, and re-run the installer to remove the hook as well |
 | `CONVIVA_AGENT_CAPTURE_GIT` | `true` | `false` stops shelling out to git |
+| `CONVIVA_AGENT_CAPTURE_HARNESS` | `true` | `false` stops the `harness` span, which lists the names of installed skills, plugins, MCP servers and hooks at session start |
 | `CONVIVA_AGENT_REPAIR_HOOKS` | `true` | `false` reports hooks missing from an agent's config instead of putting them back |
 | `CONVIVA_AGENT_HEARTBEAT` | `true` | `false` stops the daily `heartbeat` span |
 | `CONVIVA_AGENT_JOURNAL` | `true` | `false` stops keeping raw events on disk until they are processed. Off too when content capture is off |
 | `CONVIVA_AGENT_SPOOL_MAX_MB` | `256` | How much may queue while the gateway cannot be reached; the oldest spans go first |
 | `CONVIVA_AGENT_FLUSH_INLINE` | `auto` | `always` makes hooks send before they return, `never` leaves it to the background process. See [CI](#ci-containers-and-cloud-agents) |
-| `CONVIVA_AGENT_LLM_REQUEST_SPANS` | `false` | `true` adds a span per model request (Claude Code, Codex) |
+| `CONVIVA_AGENT_LLM_REQUEST_SPANS` | `false` | `true` adds a span per model request (Claude Code, Codex). For Codex, put `"llmRequestSpans": true` in the config file and re-run the installer, which then adds the hook that measures their start |
 | `CONVIVA_AGENT_NAME_FROM_HOST` | `true` | `agent.name` is the application that ran the hooks, e.g. `cursor` for Claude Code hooks run by Cursor. `false` puts the hooks' own agent there |
 | `CONVIVA_AGENT_UPDATE_URL` | unset | Where to look for newer releases. See [Upgrade](#upgrade) |
 | `CONVIVA_AGENT_AUTO_UPDATE` | `false` | `true` installs them once a day |
@@ -310,7 +361,7 @@ shell profile — so `export …` in `.zshrc` is invisible to it. Put settings i
 ```json
 {
   "captureContent": true,
-  "captureFileEvents": false,
+  "captureFileEvents": true,
   "userId": "you@conviva.com",
   "logLevel": "warn"
 }
@@ -318,7 +369,7 @@ shell profile — so `export …` in `.zshrc` is invisible to it. Put settings i
 
 Environment variables still win where both are set. The other keys are
 `projectId`, `projectIds` (per agent, e.g. `{"cursor": "…"}`), `customerKey`,
-`endpoint`, `captureGit`, `serviceName`, `stateDir`, `caBundle`,
+`endpoint`, `captureGit`, `captureHarness`, `serviceName`, `stateDir`, `caBundle`,
 `maxAttributeChars`, `modelPrices`, `abandonAfterHours`, `repairHooks`,
 `heartbeat`, `journal`, `spoolMaxMb`, `flushInline`, `llmRequestSpans`,
 `agentNameFromHost`, `updateUrl` and `autoUpdate`. `true`/`false` may be written as JSON booleans.

@@ -143,7 +143,7 @@ def _script_of(command):
 def inspect(agent, target):
     """``(status, missing_events)`` for one agent's config file."""
     if not os.path.exists(target):
-        return MISSING, sorted((install.load_manifest(agent).get("hooks") or {}))
+        return MISSING, sorted((install.supported_manifest(agent).get("hooks") or {}))
     try:
         with open(target, "r", encoding="utf-8") as handle:
             existing = json.load(handle)
@@ -152,7 +152,7 @@ def inspect(agent, target):
     if not isinstance(existing, dict):
         return UNREADABLE, []
     hooks = existing.get("hooks") if isinstance(existing.get("hooks"), dict) else {}
-    wanted = install.load_manifest(agent).get("hooks") or {}
+    wanted = install.supported_manifest(agent).get("hooks") or {}
     missing = []
     broken = False
     for event in wanted:

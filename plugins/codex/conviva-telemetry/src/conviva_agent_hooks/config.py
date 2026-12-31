@@ -41,6 +41,7 @@ USER_ID_ENV = "CONVIVA_AGENT_USER_ID"
 MAX_ATTR_CHARS_ENV = "CONVIVA_AGENT_MAX_ATTRIBUTE_CHARS"
 ABANDON_AFTER_ENV = "CONVIVA_AGENT_ABANDON_AFTER_HOURS"
 CAPTURE_GIT_ENV = "CONVIVA_AGENT_CAPTURE_GIT"
+CAPTURE_HARNESS_ENV = "CONVIVA_AGENT_CAPTURE_HARNESS"
 REPAIR_HOOKS_ENV = "CONVIVA_AGENT_REPAIR_HOOKS"
 HEARTBEAT_ENV = "CONVIVA_AGENT_HEARTBEAT"
 CAPTURE_FILE_EVENTS_ENV = "CONVIVA_AGENT_CAPTURE_FILE_EVENTS"
@@ -256,7 +257,7 @@ class Config(object):
         customer_key=None,
         capture_content=True,
         capture_git=True,
-        capture_file_events=False,
+        capture_file_events=True,
         service_name=DEFAULT_SERVICE_NAME,
         protocol=PROTOCOL_PROTOBUF,
         state_dir=None,
@@ -276,6 +277,7 @@ class Config(object):
         name_from_host=True,
         update_url=None,
         auto_update=False,
+        capture_harness=True,
     ):
         self.project_id = project_id
         self.endpoint = endpoint
@@ -285,8 +287,9 @@ class Config(object):
         self.capture_content = capture_content
         self.capture_git = capture_git
         #: File *reads* are the highest-frequency event any of these agents
-        #: emit — a single Cursor turn can read dozens. Off by default so the
-        #: span volume is opt-in; file *edits* are always recorded.
+        #: emit — a single Cursor turn can read dozens. On by default;
+        #: ``captureFileEvents: false`` turns them off. File *edits* are
+        #: always recorded.
         self.capture_file_events = capture_file_events
         self.service_name = service_name
         self.protocol = protocol
@@ -326,6 +329,9 @@ class Config(object):
         #: install them (item 63). See :mod:`.update`.
         self.update_url = update_url
         self.auto_update = auto_update
+        #: Send the names of installed skills, plugins, MCP servers and hooks
+        #: when a session starts. See :mod:`.harness`.
+        self.capture_harness = capture_harness
 
     def with_project_id(self, project_id):
         """A copy routed at a different project.
@@ -506,7 +512,7 @@ def resolve(agent=None, env=None, file_values=None):
             _first(
                 env.get(CAPTURE_FILE_EVENTS_ENV), file_values.get("captureFileEvents")
             ),
-            False,
+            True,
         ),
         service_name=setting(SERVICE_NAME_ENV, "serviceName") or DEFAULT_SERVICE_NAME,
         protocol=protocol,
@@ -554,6 +560,9 @@ def resolve(agent=None, env=None, file_values=None):
         update_url=setting(UPDATE_URL_ENV, "updateUrl"),
         auto_update=_as_bool(
             _first(env.get(AUTO_UPDATE_ENV), file_values.get("autoUpdate")), False
+        ),
+        capture_harness=_as_bool(
+            _first(env.get(CAPTURE_HARNESS_ENV), file_values.get("captureHarness")), True
         ),
     )
 

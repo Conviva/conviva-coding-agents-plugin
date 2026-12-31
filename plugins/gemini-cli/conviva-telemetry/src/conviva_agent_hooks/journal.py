@@ -60,13 +60,19 @@ def begin(config, agent, event, payload):
         return None
     stamp = time.time_ns()
     path = os.path.join(directory(config), "%d-%d%s" % (stamp, os.getpid(), SUFFIX))
-    entry = {"agent": agent, "event": event, "at": stamp, "pid": os.getpid(), "payload": payload}
+    entry = {"id": _entry_id(path), "agent": agent, "event": event, "at": stamp,
+             "pid": os.getpid(), "payload": payload}
     try:
         os.makedirs(directory(config), mode=0o700, exist_ok=True)
         _write(path, entry)
     except (OSError, ValueError, TypeError):
         return None
     return path, entry
+
+
+def _entry_id(path):
+    """Names one event, the same each time it is handled."""
+    return os.path.splitext(os.path.basename(path))[0]
 
 
 def done(kept):
@@ -208,6 +214,7 @@ def replay(config, version, handle, deadline, logger=None, now=None):
             target = path[: -len(RAW_SUFFIX)] + SUFFIX
             target = os.path.join(directory(config), "%d-%s" % (
                 entry["at"], os.path.basename(target).replace(".", "-", 2)))
+        entry.setdefault("id", _entry_id(target))
         entry["attempts"] = int(entry.get("attempts") or 0) + 1
         try:
             _write(target, entry)

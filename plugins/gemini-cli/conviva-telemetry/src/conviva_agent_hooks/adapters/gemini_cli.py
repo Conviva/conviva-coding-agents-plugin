@@ -156,22 +156,6 @@ class GeminiCliAdapter(Adapter):
             )
             recorder.llm_close({"llm.orphan": True})
 
-    def on_before_tool_selection(self, payload, recorder):
-        request = payload.get("llm_request") or {}
-        tool_config = request.get("toolConfig")
-        if not isinstance(tool_config, dict):
-            return
-        allowed = tool_config.get("allowedFunctionNames")
-        recorder.event(
-            "tool_selection",
-            {
-                "tools.mode": tool_config.get("mode"),
-                "tools.allowed_count": (
-                    len(allowed) if isinstance(allowed, list) else None
-                ),
-            },
-        )
-
     # --- tools ---------------------------------------------------------------
 
     def on_before_tool(self, payload, recorder):

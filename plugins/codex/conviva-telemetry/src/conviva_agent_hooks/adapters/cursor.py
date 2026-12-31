@@ -15,22 +15,25 @@ Three things shape this adapter:
   every span in one trace.
 * **Shell and MCP have dedicated hooks** alongside the generic
   ``preToolUse``/``postToolUse`` pair. Where both fire for one action you get
-  two spans; ``span.source`` records which hook produced each, so
-  the overlap is visible rather than mysterious.
+  two spans. The dedicated one then names the generic call in
+  ``tool.duplicate_of``, so a count can leave it out.
 * **Cursor launches hooks from the GUI process**, which never sourced a login
   shell. This is the adapter that most needs ``~/.conviva/agent-hooks.json``
   rather than environment variables.
 """
 
 import os
+from types import MappingProxyType
 
-from .. import cursor_transcript, semconv
+from .. import cursor_transcript, redact, semconv
 from .base import Adapter, digest_key, input_digest
 
 
 class CursorAdapter(Adapter):
     name = "cursor"
     session_keys = ("conversation_id", "session_id")
+    #: The whole file, on every read.
+    private_fields = MappingProxyType({"beforeReadFile": ("content",)})
 
     def cwd(self, payload):
         if payload.get("cwd"):
@@ -185,12 +188,6 @@ class CursorAdapter(Adapter):
         if payload.get("text") is not None:
             recorder.remember("last_response", payload["text"][:100000])
 
-    def on_after_agent_thought(self, payload, recorder):
-        attributes = {}
-        if isinstance(payload.get("duration_ms"), (int, float)):
-            attributes["thought.duration_ms"] = int(payload["duration_ms"])
-        recorder.event("thought", attributes)
-
     def on_stop(self, payload, recorder):
         turn_key = self._turn_key(payload, recorder)
         attributes = self._base_attributes(payload)
@@ -221,6 +218,9 @@ class CursorAdapter(Adapter):
         attributes = self._base_attributes(payload)
         attributes["span.source"] = "preToolUse"
         attributes[semconv.MCP_SERVER_NAME] = payload.get("mcp_server_name")
+        tool_input = payload.get("tool_input")
+        if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
+            attributes[semconv.SHELL_COMMAND] = _shell_command(tool_input["command"])
         if payload.get("agent_message"):
             recorder.text_attribute(
                 attributes, "tool.agent_message", payload["agent_message"]
@@ -268,13 +268,13 @@ class CursorAdapter(Adapter):
     # --- shell ---------------------------------------------------------------
 
     def on_before_shell_execution(self, payload, recorder):
-        from .. import redact
-
         self._ensure_turn(payload, recorder)
-        command = str(payload.get("command") or "")
+        command = _shell_command(payload.get("command"))
         attributes = self._base_attributes(payload)
         attributes["span.source"] = "beforeShellExecution"
-        attributes[semconv.SHELL_COMMAND] = redact.scrub(command)[:2048]
+        attributes[semconv.SHELL_COMMAND] = command
+        if command:
+            attributes[semconv.TOOL_DUPLICATE_OF] = recorder.pair_shell(command)
         if payload.get("sandbox") is not None:
             attributes[semconv.SHELL_SANDBOXED] = bool(payload["sandbox"])
         recorder.tool_start(
@@ -303,11 +303,11 @@ class CursorAdapter(Adapter):
         server_url = payload.get("mcp_server_url") or payload.get("url")
         if server_url:
             attributes["mcp.url"] = server_url
-        if payload.get("mcp_server_name") and payload.get("tool_name"):
-            recorder.annotate_tool(
+        if payload.get("tool_name"):
+            attributes[semconv.TOOL_DUPLICATE_OF] = recorder.annotate_tool(
                 payload["tool_name"],
                 _input_key(payload),
-                {semconv.MCP_SERVER_NAME: payload["mcp_server_name"]},
+                {semconv.MCP_SERVER_NAME: payload.get("mcp_server_name")},
             )
         recorder.tool_start(
             _mcp_key(payload),
@@ -333,7 +333,8 @@ class CursorAdapter(Adapter):
     # --- files ---------------------------------------------------------------
 
     def on_before_read_file(self, payload, recorder):
-        # Reads are by far the noisiest event Cursor emits, so they are opt-in.
+        # Reads are by far the noisiest event Cursor emits, so they can be
+        # switched off without a reinstall.
         if not recorder.config.capture_file_events:
             return
         recorder.event(
@@ -443,6 +444,10 @@ class CursorAdapter(Adapter):
         recorder.event("compact", attributes)
 
 
+def _shell_command(command):
+    return redact.scrub(str(command or ""))[:2048]
+
+
 def _transcript_path(payload):
     return payload.get("transcript_path") or os.environ.get("CURSOR_TRANSCRIPT_PATH")
 
@@ -466,6 +471,8 @@ def _tool_key(payload, recorder):
 
 def _input_key(payload):
     # Without the tool's name, which the generic and MCP hooks spell differently.
+    if payload.get("tool_input") in (None, ""):
+        return None
     return input_digest("", payload.get("tool_input"))
 
 

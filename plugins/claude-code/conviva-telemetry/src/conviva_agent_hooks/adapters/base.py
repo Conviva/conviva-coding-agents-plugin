@@ -13,6 +13,7 @@ implementations, and it is why the per-agent files below read as tables of
 import hashlib
 import json
 import re
+from types import MappingProxyType
 
 from .. import recorder as recorder_module
 
@@ -71,6 +72,15 @@ class Adapter(object):
     def agent_version_from_files(self, payload):
         """The running agent's version from a file it writes, or ``None``."""
         return None
+
+    #: Payload fields this adapter must never send, by event. They are dropped
+    #: as soon as the payload is read, because the journal keeps it unredacted.
+    #: ``keep()`` in the ``conviva-hook`` scripts skips the same events.
+    private_fields = MappingProxyType({})
+
+    def without_private_fields(self, event, payload):
+        private = self.private_fields.get(event, ())
+        return {key: value for key, value in payload.items() if key not in private}
 
     def has_handler(self, event):
         """Would :meth:`handle` do anything for ``event``?

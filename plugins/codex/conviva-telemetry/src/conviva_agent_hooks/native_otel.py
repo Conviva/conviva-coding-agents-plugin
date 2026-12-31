@@ -10,13 +10,11 @@ the hooks moves these too.
 **Traces only.** The gateway is only known to accept ``/v1/traces``, so metrics
 and logs are never pointed at it.
 
-**Claude Code is opt-in** (``install.sh --native-otel-claude-code``), and a
-reinstall without the flag removes what an earlier install wrote. Checked
+**Claude Code's spans repeat the hooks' token counts**, so never add the two
+sources together; tell them apart by ``conviva.telemetry.source``. Checked
 against Claude Code 2.1.334: its spans hold the user's prompt only as
 ``user_prompt`` and the agent's reply nowhere (that is in the
-``assistant_response`` *log* event, and logs are not exported), so they add
-latency and token counts without the conversation, and those tokens duplicate
-the ones the hooks backfill from the transcript.
+``assistant_response`` *log* event, and logs are not exported).
 
 =============  ===========================  ==================================
 agent          where                        how
@@ -454,15 +452,20 @@ def _strip_codex_block(text):
     A marker counts only as a comment on a line of its own. The same text in a
     string is the user's, and cutting from there would take their settings.
     """
-    begin = None
+    begin = preserve = None
     for kind, _, start, end in _toml_statements(text):
         if kind != "comment":
+            # Codex can insert [hooks.state] before a trailing marker when
+            # saving approvals. Keep that table and everything following it.
+            if begin is not None and preserve is None and kind in ("table", "array"):
+                preserve = start
             continue
         line = text[start:end].strip()
         if line == CODEX_BEGIN and begin is None:
             begin = start
         elif line == CODEX_END and begin is not None:
-            return text[:begin] + text[end:], True
+            extra = text[preserve:start] if preserve is not None else ""
+            return text[:begin] + extra + text[end:], True
     return text, False
 
 

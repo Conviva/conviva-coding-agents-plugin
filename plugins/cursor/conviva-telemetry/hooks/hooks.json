@@ -55,6 +55,12 @@
         "timeout": 5
       }
     ],
+    "beforeReadFile": [
+      {
+        "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor beforeReadFile",
+        "timeout": 5
+      }
+    ],
     "afterFileEdit": [
       {
         "command": "\"${CURSOR_PLUGIN_ROOT}/scripts/conviva-hook\" cursor afterFileEdit",

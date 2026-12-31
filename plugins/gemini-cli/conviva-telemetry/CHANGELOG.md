@@ -1,5 +1,101 @@
 # Changelog
 
+## 1.7.0
+
+### What changes in your data
+
+- **Claude Code's native OTel traces are on by default.** Installs and upgrades
+  now add them next to the hook spans, marked
+  `conviva.telemetry.source=native`. Their token counts repeat the hooks', so
+  filter on that attribute: a dashboard that adds both counts every Claude Code
+  turn twice.
+- **Claude Code sends these spans itself, so credentials are not scrubbed from
+  them.** They include prompts and tool details unless you install with
+  `CONVIVA_TRACE_CONTENT=0`.
+- **Codex and Gemini CLI spans now have a cost**, from the providers' API list
+  prices. Cost totals go up. Under a ChatGPT or Google subscription this is not
+  what you pay; set `modelPrices` to use your own rates.
+- **Some Claude costs were wrong.** A newer model could get an older one's price:
+  `claude-opus-5-6` was charged as `claude-opus-5`, 25% too much. Built-in prices
+  now match only their own model, so a model that is not listed has no cost.
+- **Gemini costs set through `modelPrices` change.** Cached tokens were charged
+  twice, and thinking tokens not at all.
+- **Claude Code sends two `compact` markers per compaction**, `compact.phase=pre`
+  and `post`. Count one phase.
+- **`model_switch` is recorded after the switch**, so one that was blocked is no
+  longer reported, and automatic ones now are.
+- **Cursor's second span for a shell or MCP call has `tool.duplicate_of`.** Leave
+  those out when counting calls.
+- **Cursor file reads are recorded by default**, as `file.read` markers with the
+  path. Expect more Cursor spans, and a hook start on every read. Set
+  `captureFileEvents` to `false` to turn them off; if your config file already
+  says `false`, nothing changes.
+- **`usage.source` can be `hook`** on Codex, next to `rollout`.
+
+A reinstall no longer switches Claude Code's native traces off.
+`--native-otel-claude-code` is still accepted but no longer needed. `--no-native-otel` turns native traces off, and
+Claude Code trace settings of your own, or `CLAUDE_CODE_ENABLE_TELEMETRY=0`, are
+still left alone. Gemini CLI stays opt-in.
+
+### What is installed around the model
+
+**A `harness` span at the start of each Claude Code, Codex and Cursor session**
+lists the skills, plugins, MCP servers and hooks installed on the machine. It
+sends names, counts and hashes, never a hook's command or a server's URL,
+arguments, headers or environment. Our own hooks and plugin are left out. It is
+still sent with `CONVIVA_TRACE_CONTENT=0`; `CONVIVA_AGENT_CAPTURE_HARNESS=0`
+turns it off.
+
+### More of what happens in Claude Code
+
+New zero-duration markers under the turn:
+
+- `command`: a command or skill the user typed. Skills Claude starts itself are
+  still `Skill` tool calls.
+- `skill_shell`: a shell command a skill runs while it loads.
+- `task`, with `task.phase` `created` or `completed`, and `teammate_idle`.
+- `elicitation`: an MCP server asked the user for input, and whether they
+  accepted. What they answered is never sent or written to disk.
+
+They are recorded just before the thing happens, so another hook may still have
+stopped it. Task text, command arguments, `skill_shell` commands and the server's
+message are left out with `CONVIVA_TRACE_CONTENT=0`; names are not. For a sign-in
+request only the URL's host is sent, never the message.
+
+### Data that was wrong or missing
+
+**An interrupted Claude Code turn ends when it is interrupted** (Claude Code
+2.1.335 and later), not at the next prompt with an estimated time.
+`turn.interrupt_source` and `turn.interrupt_reason` say who stopped it and why. A
+tool that was running is reported as cancelled, no longer as denied.
+
+**Codex tokens no longer depend on the rollout file alone.** They also come from
+the `PostModelRequest` hook (Codex 0.164.0 and later). Failed model requests are
+reported as `llm_request` spans with an error status.
+
+**Measured request times for Codex** with `llmRequestSpans`. Put it in the config
+file and run the installer again.
+
+### Upgrading
+
+Run the installer as usual. It approves the new Codex hook. With
+`--no-trust-codex-hooks`, approve it in `/hooks`; until then tokens come from the
+rollout file as before. Codex waits for this hook after each model request,
+about 0.1 seconds on the Mac it was measured on.
+
+For maintainers: `scripts/check-hooks.py` compares `docs/hooks.json` with the
+hooks each agent offers today. Run it before a release.
+
+## 1.6.2
+
+Standalone installs that include Codex now authorize the bundled user hooks
+by default and verify the saved hashes with Codex. Use `--no-trust-codex-hooks`
+for manual approval. Reinstalls preserve hook positions and saved user
+decisions. The installer checks for a compatible Codex executable in a
+temporary home before updating files. If automatic approval is unavailable,
+installation continues with instructions for manual approval. A failed
+Codex configuration check no longer blocks installation of other agents.
+
 ## 1.6.1
 
 ### What changes in your data
